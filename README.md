@@ -197,7 +197,7 @@ meeting_summary_workflow/
 │   └── gmail_server.py          # FastMCP server → Gmail API (port 8083)
 ├── frontend/index.html          # single-page UI (vanilla JS, SSE)
 ├── tests/                       # offline unittest suite
-├── pyproject.toml / uv.lock
+├── pyproject.toml / uv.lock    # dependencies (single source of truth) / exact locked versions
 └── .env.example
 ```
 
@@ -229,9 +229,13 @@ The Google client library is synchronous, while FastMCP runs tools on an asyncio
 **Prerequisites:** Python 3.11, [uv](https://docs.astral.sh/uv/), an OpenAI API key, and a Google Cloud project with the **Gmail API** and **Google Calendar API** enabled.
 
 ```bash
-uv sync                               # create .venv from uv.lock
+uv sync                               # create .venv from uv.lock (includes the dev group used by the tests)
 cp .env.example .env                  # then set OPENAI_API_KEY
 ```
+
+Dependencies are declared in `pyproject.toml` and pinned in `uv.lock`; there is no `requirements.txt`.
+Add or remove a dependency with `uv add <package>` / `uv remove <package>`, which update both files.
+`httpx` is in the `dev` group because `fastapi.testclient` needs it.
 
 Local files at the project root (all git-ignored):
 
@@ -321,6 +325,11 @@ This is a prototype for a single user running locally, not a production service.
 - **In-memory sessions:** UI sessions live in a process-local dict, so only a single Uvicorn worker is supported.
 - **No authentication** on the web API.
 - The workflow's `MemoryTool` appends decisions and action items on every run, even for the same notes.
+- **The fixed workflow runs once per process.** `src/workflow/pipeline.py` builds the Graphite topics,
+  nodes and workflow as module-level singletons. Invoking that same `workflow` a second time in the same
+  Python process did not complete in testing (it hung). The cause was not investigated. `main.py` is
+  unaffected because each CLI run is a new process, but the workflow cannot yet be reused inside a
+  long-running process such as the web server. A likely direction is to build a fresh workflow per run.
 
 - **Duplicate detection is heuristic.** Character similarity handles reworded titles ("Binome team mtg" scores 0.88) but not reordered ones ("Team meeting (Binome)" scores 0.60, so the email would be sent again after human review). Two different meetings on the same day with near-identical titles would be treated as one. The CLI workflow uses a stricter exact match on name, title and date.
 - **120 s per agent event**, including the time the user takes to review an email. After that the run is cancelled and must be restarted.
