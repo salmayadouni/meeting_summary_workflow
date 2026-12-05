@@ -24,6 +24,7 @@ from grafi.topics.topic_impl.output_topic import OutputTopic
 from grafi.topics.topic_impl.topic import Topic
 from grafi.workflows.impl.event_driven_workflow import EventDrivenWorkflow
 
+from src.clock import date_context
 from src.config import OPENAI_API_KEY
 from src.workflow.prompts import EXTRACTOR_PROMPT, FORMATTER_PROMPT
 from src.workflow.tools import EmailComposerTool, EmailSenderTool, GoogleCalendarTool, MemoryTool
@@ -80,6 +81,9 @@ async def publish_meeting_notes(meeting_notes: str, conversation_id: str | None 
     """
     Publish the notes to the input topic and return the event to pass to `workflow.invoke`.
 
+    The notes are preceded by today's reference dates (computed now, for this
+    run) so the extractor can resolve "Friday" or "May 6" without guessing the year.
+
     `conversation_id` identifies the run; the web server sets it to the UI
     session id so EmailSenderTool can show its previews in that browser tab.
     """
@@ -95,7 +99,7 @@ async def publish_meeting_notes(meeting_notes: str, conversation_id: str | None 
         publisher_name="user",
         publisher_type="external",
         topic_name=input_topic.name,
-        data=[Message(role="user", content=meeting_notes)],
+        data=[Message(role="user", content=f"{date_context()}\n\nMeeting notes:\n{meeting_notes}")],
         consumed_events=[],
     )
     return await input_topic.publish_data(input_event)

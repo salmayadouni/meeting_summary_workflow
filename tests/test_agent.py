@@ -308,7 +308,7 @@ class SendEmailTests(AgentTestCase):
         self.assertEqual((url, tool), (GMAIL_URL, "send_email"))
         self.assertEqual(payload["to_address"], "alice@example.com")
         self.assertEqual(payload["body"], EMAIL_ARGS["body"])
-        self.assertIn("DTSTART:20260511T100000", payload["ics_content"])
+        self.assertIn("DTSTART:20260511T080000Z", payload["ics_content"])
 
     async def test_cancel_does_not_send(self):
         task = asyncio.create_task(self.agent._execute("send_email_with_confirmation", dict(EMAIL_ARGS)))
@@ -375,7 +375,7 @@ class SendEmailTests(AgentTestCase):
         self.assertTrue(result["calendar_invite_attached"])
         ics = self.mcp.await_args.args[2]["ics_content"]
         self.assertIn("SUMMARY:Team Sync", ics)
-        self.assertIn("DTSTART:20260511T150000", ics)
+        self.assertIn("DTSTART:20260511T130000Z", ics)
         self.assertIn("LOCATION:Room B", ics)
 
     async def test_partial_next_meeting_args_are_not_mixed_with_another_event(self):
@@ -395,7 +395,7 @@ class SendEmailTests(AgentTestCase):
         args = dict(EMAIL_ARGS, next_meeting_time="", next_meeting_location=None)
         await self.send_and_confirm(args)
         ics = self.mcp.await_args.args[2]["ics_content"]
-        self.assertIn("DTSTART:20260511T090000", ics)
+        self.assertIn("DTSTART:20260511T070000Z", ics)
         self.assertIn("LOCATION:TBD", ics)
 
     async def test_no_next_meeting_sends_without_invite(self):

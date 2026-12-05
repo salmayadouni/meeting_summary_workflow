@@ -63,6 +63,11 @@ def _positive_int(name: str, default: int) -> int:
     return value
 
 
+# ── Time ─────────────────────────────────────────────────────
+# IANA timezone used for "today" in prompts, calendar events and .ics invites.
+APP_TIMEZONE = os.getenv("APP_TIMEZONE", "Europe/Zurich")
+
+
 # ── Agent limits ─────────────────────────────────────────────
 # One iteration = one LLM call (+ the tool calls it requests). A normal run needs
 # roughly one per email, plus calendar and summary steps; the cap only stops a

@@ -20,7 +20,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from googleapiclient.discovery import build  # noqa: E402
 
-from src.config import CALENDAR_MCP_PORT, MCP_HOST, MCP_PATH  # noqa: E402
+from src.config import APP_TIMEZONE, CALENDAR_MCP_PORT, MCP_HOST, MCP_PATH  # noqa: E402
 from src.integrations.google_auth import get_google_credentials  # noqa: E402
 from src.services.contacts import load_contacts  # noqa: E402
 
@@ -30,7 +30,7 @@ from src.services.contacts import load_contacts  # noqa: E402
 mcp = FastMCP("Google Calendar MCP Server", host=MCP_HOST, port=CALENDAR_MCP_PORT, streamable_http_path=MCP_PATH)
 
 CALENDAR_ID    = "primary"
-TIMEZONE       = "Europe/Zurich"
+TIMEZONE       = APP_TIMEZONE   # events are created in local time of this zone
 DURATION_HOURS = 1
 MEET_LINK_DELAY_SECONDS = 1  # Google generates the Meet link asynchronously after insert
 

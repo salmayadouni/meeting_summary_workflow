@@ -21,6 +21,8 @@ Important rules:
 - Send emails one by one (not all at once) so the user can review each one
 - If an email is cancelled by the user, still continue with the others
 - Be concise in reasoning between tool calls
+- Use the reference date below to resolve relative dates and dates without a year;
+  always pass dates to tools as YYYY-MM-DD
 - The summary should include: meeting title, date, attendees, decisions, action items, calendar updates
 - IMPORTANT: when calling send_email_with_confirmation, ALWAYS fill in next_meeting_title,
   next_meeting_date (YYYY-MM-DD), next_meeting_time (HH:MM), and next_meeting_location if a

@@ -65,7 +65,7 @@ Rules:
 - cancelled_events: use the EXACT original title of the event in the calendar. 
 - Empty lists [] if nothing applies. No markdown. No explanations.
 - NOTE: the meeting notes may be messy and unstructured. Use your best judgment to extract the relevant information accurately.
-- Current year: 2026.
+- The message starts with a reference date block: use it to resolve relative dates and dates without a year.
 """
 
 FORMATTER_PROMPT = """

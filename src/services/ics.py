@@ -2,7 +2,9 @@
 
 import re
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+
+from src.clock import app_timezone
 
 # (strptime format, use date+time?) tried in order.
 _DATE_FORMATS = [
@@ -31,13 +33,20 @@ def parse_datetime(date_str: str, time_str: str) -> datetime | None:
 
 
 def generate_ics(title: str, date_str: str, time_str: str, location: str) -> str:
-    """Return a one-hour VEVENT invite with a 15-minute reminder, or "" if the date cannot be parsed."""
+    """
+    Return a one-hour VEVENT invite with a 15-minute reminder, or "" if the date
+    cannot be parsed. `date_str` / `time_str` are local to APP_TIMEZONE.
+    """
     dt = parse_datetime(date_str, time_str)
     if dt is None:
         return ""
 
-    dtstart = dt.strftime("%Y%m%dT%H%M%S")
-    dtend   = (dt + timedelta(hours=1)).strftime("%Y%m%dT%H%M%S")
+    # The meeting time is local to the app's timezone; written in UTC ("Z") so every
+    # recipient's calendar shows it at the right moment (a time without zone is
+    # "floating" and would be read in each recipient's own timezone).
+    start   = dt.replace(tzinfo=app_timezone()).astimezone(timezone.utc)
+    dtstart = start.strftime("%Y%m%dT%H%M%SZ")
+    dtend   = (start + timedelta(hours=1)).strftime("%Y%m%dT%H%M%SZ")
 
     return (
         "BEGIN:VCALENDAR\r\n"

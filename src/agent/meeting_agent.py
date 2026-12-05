@@ -19,6 +19,7 @@ from src.agent.prompts import EMAIL_REVISION_PROMPT, SYSTEM_PROMPT
 from src.agent.tool_args import InvalidToolCall, parse_arguments, validate_tool_args
 from src.agent.tool_schemas import TOOLS
 from src import config
+from src.clock import date_context
 from src.config import OPENAI_API_KEY
 from src.integrations.mcp_client import McpToolError
 from src.services import calendar_service, email_ledger, email_service
@@ -66,7 +67,7 @@ class MeetingAgent:
         if the run failed or ran out of budget.
         """
         messages: list[Any] = [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": f"{SYSTEM_PROMPT}\n{date_context()}"},
             {"role": "user",   "content": meeting_notes},
         ]
 

@@ -276,7 +276,7 @@ Python 3.11 · [uv](https://docs.astral.sh/uv/) · OpenAI API (GPT-4o, GPT-4o-mi
 ## How the MCP servers talk to Google
 
 1. `src/integrations/mcp_client.call_mcp(url, tool, args)` opens a **streamable-HTTP MCP session**, calls one tool, parses the JSON result and closes the session. It raises `RuntimeError` (with the tool's message) if the tool reports an error.
-2. `mcp_servers/calendar_server.py` exposes `create_calendar_event(title, date, time, location, attendees)` and `delete_calendar_event(title)`. Attendee names are resolved to emails with `contacts.json`. Events are one hour long, in `Europe/Zurich`, and invitations are sent to the attendees.
+2. `mcp_servers/calendar_server.py` exposes `create_calendar_event(title, date, time, location, attendees)` and `delete_calendar_event(title)`. Attendee names are resolved to emails with `contacts.json`. Events are one hour long, in `APP_TIMEZONE` (default `Europe/Zurich`), and invitations are sent to the attendees.
 3. `mcp_servers/gmail_server.py` exposes `send_email(to_address, subject, body, ics_content="")`. It builds a MIME message, attaches the `.ics` if one is given, and sends it from the authenticated account.
 4. Both servers call `get_google_credentials()`. It reuses `token.json`, refreshes it if it has expired, and otherwise opens the browser OAuth consent flow using `credentials.json`.
 
@@ -287,6 +287,28 @@ The servers own the Google credentials. The rest of the application only knows t
 This fits a **local, single-user** app, where the only legitimate client runs on the same machine. It is *not* an access-control mechanism: any process running on the same machine (any local user, any script) can still call the tools. If the servers were ever split across machines or shared, loopback binding would have to be replaced by real authentication (e.g. OAuth bearer tokens or mutual TLS) and TLS, not simply re-opened to `0.0.0.0`.
 
 The Google client library is synchronous, while FastMCP runs tools on an asyncio event loop. Every blocking call (credential refresh, HTTP request) therefore runs in a worker thread with `asyncio.to_thread`, and the wait for the Meet link uses `asyncio.sleep`, so a slow Google call never freezes the server.
+
+## Dates and timezone
+
+LLMs do not know today's date, and the extractor used to be told "Current year: 2026". Now
+`src/clock.py` builds a reference block **at the start of every run** (never at import time, so a server
+running for days never works with a stale date):
+
+```text
+Reference date: today is Saturday 2026-12-05 (timezone Europe/Zurich).
+Current week (Monday to Sunday): Monday 2026-11-30 to Sunday 2026-12-06; its Friday is 2026-12-04. Next week starts on Monday 2026-12-07.
+Date rules: if the notes state the meeting date, interpret relative expressions … from the meeting date; otherwise from today. …
+```
+
+The agent receives it at the end of its system message; the fixed workflow puts it before the notes in
+the extractor's input (that node's system prompt is built once, at import). The week boundaries are
+computed in code, so "before the weekend" maps to an explicit date instead of the model's own
+calendar arithmetic.
+
+One setting, `APP_TIMEZONE` (default `Europe/Zurich`, validated at start-up), decides what "today" is,
+the timezone of created calendar events and the time in `.ics` invites. The invites now carry UTC
+times (`DTSTART:20260511T080000Z` for 10:00 in Zurich in May); they used to carry "floating" times,
+which each recipient's calendar placed at 10:00 *in their own timezone*.
 
 ---
 
@@ -397,7 +419,7 @@ This is a prototype for a single user running locally, not a production service.
 
 - **Local JSON files** for memory and contacts. Writes are read-modify-write without locking, and the workflow's hand-off file `temp_pipeline_data.json` is global, so concurrent runs can interfere with each other.
 - **People are identified by name only.** Two people with the same name are treated as one, and a name must match `contacts.json` exactly.
-- **Hard-coded context:** the extractor prompt says "Current year: 2026", the calendar timezone is `Europe/Zurich`, events last one hour, and the team name "Binome" appears in prompts and email signatures.
+- **Hard-coded context:** events last one hour, and the team name "Binome" appears in prompts and email signatures. (The date and timezone are no longer hard-coded: see [Dates and timezone](#dates-and-timezone).) Whether the model resolves relative deadlines correctly from the reference dates it is given is not tested automatically: that would need the real model.
 - **In-memory sessions:** UI sessions live in a process-local dict, so only a single Uvicorn worker is supported.
 - **No authentication** on the web API or the MCP servers. Both MCP servers are bound to `127.0.0.1` (see [Network exposure](#how-the-mcp-servers-talk-to-google)), which keeps them off the network but does not authenticate local processes.
 - The workflow's `MemoryTool` appends decisions and action items on every run, even for the same notes.

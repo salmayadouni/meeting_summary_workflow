@@ -9,7 +9,9 @@ so every scenario that invokes the workflow runs inside a single test method.
 import asyncio
 import json
 import unittest
+from datetime import datetime
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -41,6 +43,8 @@ def chat_completion(text: str) -> ChatCompletion:
 class FakeGraphiOpenAI:
     """Replaces the AsyncClient used by Graphite's OpenAITool (extractor and formatter nodes)."""
 
+    extractor_inputs: list[str] = []
+
     def __init__(self, **_):
         self.chat = self.completions = self
 
@@ -52,6 +56,8 @@ class FakeGraphiOpenAI:
 
     async def create(self, messages, **_):
         is_extractor = "meeting analyst" in messages[0]["content"]
+        if is_extractor:
+            FakeGraphiOpenAI.extractor_inputs.append(messages[-1]["content"])
         return chat_completion(json.dumps(EXTRACTED) if is_extractor else "FINAL SUMMARY")
 
 
@@ -98,6 +104,8 @@ class WorkflowServerRunTests(OfflineTestCase):
         self._start(patch("grafi.tools.llms.impl.openai_tool.AsyncClient", FakeGraphiOpenAI))
         self._start(patch("openai.OpenAI", FakeComposerOpenAI))
         self.mcp.return_value = {"status": "sent"}
+        self._start(patch("src.clock.now", return_value=datetime(2026, 12, 5, 9, 0, tzinfo=ZoneInfo("Europe/Zurich"))))
+        FakeGraphiOpenAI.extractor_inputs = []
 
     def new_session(self):
         session = workflow_app_module.UISession(session_id=f"run-{len(sessions)}-{id(self)}")
@@ -133,6 +141,11 @@ class WorkflowServerRunTests(OfflineTestCase):
             self.assertEqual(events[-1], {"type": "result", "content": "FINAL SUMMARY"})
             self.assertEqual(self.emails_sent(), 1)
             self.assertEqual(self.read_memory()["sent_emails"][0]["name"], "Alice")
+
+            # The extractor received today's reference date, computed for this run, before the notes.
+            extractor_input = FakeGraphiOpenAI.extractor_inputs[0]
+            self.assertTrue(extractor_input.startswith("Reference date: today is Saturday 2026-12-05"))
+            self.assertTrue(extractor_input.endswith("Meeting notes:\n" + NOTES))
 
         with self.subTest("second run on the same event loop: already emailed, skipped"):
             events = await self.run_stream()
