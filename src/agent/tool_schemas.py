@@ -8,24 +8,13 @@ TOOLS = [
     {
         "type": "function",
         "function": {
-            "name": "check_email_sent",
-            "description": "Check if an email was already sent to a person for this specific meeting. Always call this before send_email_with_confirmation.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "name":          {"type": "string", "description": "Full name of the person"},
-                    "meeting_title": {"type": "string", "description": "Title of the meeting"},
-                    "meeting_date":  {"type": "string", "description": "Date of the meeting (YYYY-MM-DD or as written)"},
-                },
-                "required": ["name", "meeting_title", "meeting_date"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
             "name": "send_email_with_confirmation",
-            "description": "Compose and send a personalised email to a meeting participant. The user will review and approve it before sending.",
+            "description": (
+                "Compose and send a personalised email to a meeting participant. The user will review and "
+                "approve it before sending. Duplicates are handled by the tool: if this person was already "
+                "emailed about this meeting it returns status 'skipped' without sending. Possible statuses: "
+                "sent, skipped, cancelled_by_user, failed, unknown_outcome."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -41,26 +30,6 @@ TOOLS = [
                     "next_meeting_location":{"type": "string", "description": "Location of the next meeting (optional)"},
                 },
                 "required": ["recipient_name", "recipient_type", "subject", "body", "meeting_title", "meeting_date"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "record_email_sent",
-            "description": "Record that an email was successfully sent. Call this after every successful send.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "name":           {"type": "string"},
-                    "meeting_title":  {"type": "string"},
-                    "meeting_date":   {"type": "string"},
-                    "attendees":      {"type": "array", "items": {"type": "string"}},
-                    "absent_people":  {"type": "array", "items": {"type": "string"}},
-                    "decisions":      {"type": "array", "items": {"type": "string"}},
-                    "action_items":   {"type": "array", "items": {"type": "string"}},
-                },
-                "required": ["name", "meeting_title", "meeting_date"],
             },
         },
     },

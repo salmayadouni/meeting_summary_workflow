@@ -6,8 +6,12 @@ The OpenAI client and the MCP client are always replaced by fakes.
 
 import asyncio
 import unittest
+from unittest.mock import patch
 
 from src.agent.meeting_agent import MeetingAgent
+from src.agent.tool_schemas import TOOLS
+from src.integrations.mcp_client import McpToolError
+from src.services import email_ledger
 from src.session import UISession, sessions
 
 from tests.helpers import (
@@ -60,59 +64,42 @@ class AgentTestCase(OfflineTestCase):
         sessions[self.session.session_id] = self.session
         self.addCleanup(sessions.pop, self.session.session_id, None)
         self.agent = MeetingAgent(session_id=self.session.session_id)
+        self.mcp.return_value = {"status": "sent", "message_id": "m-1"}   # Gmail MCP confirmation
+        self.addCleanup(email_ledger._in_flight.clear)
 
 
-# What the LLM typically passes to record_email_sent after a successful send.
-FULL_RECORD = {
+# A sent email as recorded in memory.
+SENT_RECORD = {
     "name": "Alice",
     "meeting_title": "Binome team meeting",
     "meeting_date": "2026-05-04",
-    "attendees": ["Alice", "Robin"],
-    "absent_people": ["Casey"],
-    "decisions": ["Split the demo presentation in two parts"],
-    "action_items": ["Robin: slides by May 7", "Casey: pipeline docs by May 6"],
+    "status": "sent",
 }
 
 
-class CheckAndRecordEmailTests(AgentTestCase):
-    async def record(self, **overrides) -> dict:
-        return await self.agent._execute("record_email_sent", {**FULL_RECORD, **overrides})
+class DuplicateRuleTests(AgentTestCase):
+    """The rule itself (email_ledger.find_duplicate): same person, same date, similar title."""
 
-    async def check(self, name="Alice", title="Binome team meeting", date="2026-05-04") -> dict:
-        return await self.agent._execute(
-            "check_email_sent", {"name": name, "meeting_title": title, "meeting_date": date}
-        )
+    def record(self, **overrides) -> None:
+        memory = self.read_memory() if self.memory_path.exists() else {}
+        memory.setdefault("sent_emails", []).append({**SENT_RECORD, **overrides})
+        self.write_memory(memory)
 
-    async def test_no_previous_email(self):
-        result = await self.check()
-        self.assertFalse(result["already_sent"])
-        self.assertEqual(result["similarity"], 0)
-        self.assertIsNone(result["best_match"])
+    def check(self, name="Alice", title="Binome team meeting", date="2026-05-04"):
+        return email_ledger.find_duplicate(name, title, date)
 
-    async def test_record_persists_meeting_and_snapshot(self):
-        self.assertEqual(await self.record(), {"status": "recorded", "name": "Alice"})
+    def test_no_previous_email(self):
+        self.assertIsNone(self.check())
 
-        stored = self.read_memory()["sent_emails"][0]
-        self.assertEqual(stored["meeting_title"], "Binome team meeting")
-        self.assertEqual(stored["meeting_date"], "2026-05-04")
-        self.assertEqual(stored["snapshot"]["absent_people"], ["Casey"])
-
-    # ── identical meeting ────────────────────────────────────────────
-
-    async def test_regression_identical_meeting_is_detected(self):
+    def test_regression_identical_meeting_is_detected(self):
         """Regression: the record's fingerprint included attendees/decisions/tasks while the
         check (name, title, date only) did not, so the same meeting scored ~0.25 and was missed."""
-        await self.record()
-        result = await self.check(name=" alice ")
+        self.record()
+        duplicate = self.check(name=" alice ")
+        self.assertEqual((duplicate.reason, duplicate.similarity), ("already_sent", 1.0))
 
-        self.assertTrue(result["already_sent"])
-        self.assertEqual(result["similarity"], 1.0)
-        self.assertEqual(result["reason"], "Similar meeting already processed")
-
-    # ── reformulated notes of the same meeting ───────────────────────
-
-    async def test_reformulated_title_or_date_is_still_the_same_meeting(self):
-        await self.record()
+    def test_reformulated_title_or_date_is_still_the_same_meeting(self):
+        self.record()
         variants = [
             ("Binome Team Meeting", "2026-05-04"),           # casing
             ("Binome team meeting — May 4", "2026-05-04"),   # extra words
@@ -122,35 +109,185 @@ class CheckAndRecordEmailTests(AgentTestCase):
         ]
         for title, date in variants:
             with self.subTest(title=title, date=date):
-                self.assertTrue((await self.check(title=title, date=date))["already_sent"])
+                self.assertIsNotNone(self.check(title=title, date=date))
 
-    # ── genuinely different meetings ─────────────────────────────────
-
-    async def test_regression_same_title_on_another_day_is_a_different_meeting(self):
+    def test_regression_same_title_on_another_day_is_a_different_meeting(self):
         """Regression: the date was ignored, so a recurring meeting was only ever emailed once."""
-        await self.record()
-        self.assertFalse((await self.check(date="2026-05-11"))["already_sent"])
+        self.record()
+        self.assertIsNone(self.check(date="2026-05-11"))
 
-    async def test_different_meeting_on_the_same_day_is_not_a_duplicate(self):
-        await self.record(meeting_title="Sprint Planning")
-        self.assertFalse((await self.check(title="Design Review"))["already_sent"])
+    def test_different_meeting_on_the_same_day_is_not_a_duplicate(self):
+        self.record(meeting_title="Sprint Planning")
+        self.assertIsNone(self.check(title="Design Review"))
 
-    async def test_other_person_is_not_a_duplicate(self):
-        await self.record()
-        self.assertFalse((await self.check(name="Bob"))["already_sent"])
+    def test_other_person_is_not_a_duplicate(self):
+        self.record()
+        self.assertIsNone(self.check(name="Bob"))
 
-    # ── memory written by older versions / the CLI workflow ──────────
-
-    async def test_existing_memory_entries_are_matched_on_title_and_date(self):
+    def test_entries_without_status_from_older_versions_and_the_cli_count_as_sent(self):
         self.write_memory({"sent_emails": [
-            # old agent entry: content-based fingerprint, now ignored
             {"name": "Alice", "meeting_title": "Binome team meeting", "meeting_date": "2026-05-04",
              "fingerprint": "binome team meeting alice robin casey split the demo", "snapshot": {}},
-            # CLI workflow entry
             {"name": "Bob", "meeting_title": "Binome team meeting", "meeting_date": "2026-05-04"},
         ]})
-        self.assertTrue((await self.check(name="Alice"))["already_sent"])
-        self.assertTrue((await self.check(name="Bob"))["already_sent"])
+        self.assertEqual(self.check(name="Alice").reason, "already_sent")
+        self.assertEqual(self.check(name="Bob").reason, "already_sent")
+
+    def test_unknown_outcome_blocks_with_its_own_reason(self):
+        self.record(status="unknown")
+        self.assertEqual(self.check().reason, "outcome_unknown")
+
+
+SEND_ARGS = dict(EMAIL_ARGS, meeting_title="Binome team meeting", meeting_date="2026-05-04")
+
+
+class EnforcedDeduplicationTests(AgentTestCase):
+    """The check → review → send → record sequence is enforced by the send tool, not by the LLM."""
+
+    def sent_emails(self) -> list[dict]:
+        return self.read_memory()["sent_emails"] if self.memory_path.exists() else []
+
+    def gmail_calls(self) -> int:
+        return sum(call.args[1] == "send_email" for call in self.mcp.await_args_list)
+
+    async def start_send(self, agent=None, session=None):
+        agent, session = agent or self.agent, session or self.session
+        task = asyncio.create_task(agent._execute("send_email_with_confirmation", dict(SEND_ARGS)))
+        await next_event(session, "confirm_email")
+        return task
+
+    def test_llm_has_no_tool_to_skip_or_fake_the_bookkeeping(self):
+        names = [tool["function"]["name"] for tool in TOOLS]
+        self.assertNotIn("check_email_sent", names)
+        self.assertNotIn("record_email_sent", names)
+        self.assertEqual(set(names), set(self.agent._handlers))
+
+    async def test_success_is_recorded_after_gmail_confirms(self):
+        task = await self.start_send()
+        self.assertEqual(self.sent_emails(), [])   # nothing recorded while under review
+        await reply(self.session, "Y")
+        self.assertEqual((await task)["status"], "sent")
+
+        [entry] = self.sent_emails()
+        self.assertEqual((entry["name"], entry["meeting_title"], entry["meeting_date"], entry["status"]),
+                         ("Alice", "Binome team meeting", "2026-05-04", "sent"))
+        self.assertEqual(entry["message_id"], "m-1")
+        self.assertEqual(entry["to"], "alice@example.com")
+
+    async def test_regression_second_request_is_skipped_without_review_or_send(self):
+        """Regression: deduplication depended on the LLM calling check_email_sent and
+        record_email_sent; if it forgot either, the person was emailed again."""
+        task = await self.start_send()
+        await reply(self.session, "Y")
+        await task
+
+        result = await self.agent._execute("send_email_with_confirmation", dict(SEND_ARGS, subject="Reworded"))
+
+        self.assertEqual(result["status"], "skipped")
+        self.assertEqual(result["reason"], "already_sent")
+        self.assertTrue(self.session.sse_queue.empty())   # no preview shown
+        self.assertEqual(self.gmail_calls(), 1)
+
+    async def test_cancel_records_nothing_and_allows_a_later_attempt(self):
+        task = await self.start_send()
+        await reply(self.session, "C")
+        self.assertEqual((await task)["status"], "cancelled_by_user")
+        self.assertEqual(self.sent_emails(), [])
+
+        task = await self.start_send()   # previewed again: cancellation is not "sent"
+        await reply(self.session, "C")
+        await task
+
+    async def test_gmail_error_records_nothing(self):
+        self.mcp.side_effect = McpToolError("MCP tool 'send_email' returned error: quota exceeded")
+        task = await self.start_send()
+        await reply(self.session, "Y")
+        result = await task
+
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("quota exceeded", result["reason"])
+        self.assertEqual(self.sent_emails(), [])
+        self.assertIsNone(email_ledger.find_duplicate("Alice", "Binome team meeting", "2026-05-04"))
+
+    async def test_lost_connection_is_an_unknown_outcome_that_blocks_resending(self):
+        self.mcp.side_effect = ConnectionResetError("connection lost")
+        task = await self.start_send()
+        await reply(self.session, "Y")
+        result = await task
+
+        self.assertEqual(result["status"], "unknown_outcome")
+        [entry] = self.sent_emails()
+        self.assertEqual(entry["status"], "unknown")
+        self.assertIn("connection lost", entry["error"])
+
+        retry = await self.agent._execute("send_email_with_confirmation", dict(SEND_ARGS))
+        self.assertEqual((retry["status"], retry["reason"]), ("skipped", "outcome_unknown"))
+        self.assertIn("Sent", retry["detail"])
+
+    async def test_unexpected_gmail_response_is_an_unknown_outcome(self):
+        self.mcp.return_value = {"raw": "???"}
+        task = await self.start_send()
+        await reply(self.session, "Y")
+        self.assertEqual((await task)["status"], "unknown_outcome")
+        self.assertEqual(self.sent_emails()[0]["status"], "unknown")
+
+    async def test_run_cancelled_while_sending_is_recorded_as_unknown(self):
+        gmail_called = asyncio.Event()
+
+        async def hanging_send(*_):
+            gmail_called.set()
+            await asyncio.sleep(10)
+
+        self.mcp.side_effect = hanging_send
+        task = await self.start_send()
+        await reply(self.session, "Y")
+        await gmail_called.wait()
+        task.cancel()   # e.g. the browser tab was closed
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+        self.assertEqual(self.sent_emails()[0]["status"], "unknown")
+        self.assertEqual(email_ledger._in_flight, [])
+
+    async def test_concurrent_runs_cannot_both_email_the_same_person(self):
+        other_session = UISession(session_id="other-session")
+        sessions[other_session.session_id] = other_session
+        self.addCleanup(sessions.pop, other_session.session_id, None)
+        other_agent = MeetingAgent(session_id=other_session.session_id)
+
+        first = await self.start_send()   # under review in tab 1
+        second = await other_agent._execute("send_email_with_confirmation", dict(SEND_ARGS))
+        self.assertEqual((second["status"], second["reason"]), ("skipped", "in_progress"))
+
+        await reply(self.session, "Y")
+        await first
+        self.assertEqual(self.gmail_calls(), 1)
+        self.assertEqual(email_ledger._in_flight, [])
+
+    async def test_reservation_is_released_when_the_review_is_cancelled(self):
+        first = await self.start_send()
+        first.cancel()   # tab closed during review
+        with self.assertRaises(asyncio.CancelledError):
+            await first
+        self.assertEqual(email_ledger._in_flight, [])
+        self.assertEqual(self.sent_emails(), [])
+
+    async def test_memory_written_during_review_is_not_overwritten(self):
+        task = await self.start_send()
+        self.write_memory({"created_calendar_events": [{"title": "Team Sync"}]})   # another run
+        await reply(self.session, "Y")
+        await task
+        memory = self.read_memory()
+        self.assertEqual(memory["created_calendar_events"], [{"title": "Team Sync"}])
+        self.assertEqual(len(memory["sent_emails"]), 1)
+
+    async def test_sent_but_unrecordable_is_reported_not_raised(self):
+        task = await self.start_send()
+        with patch("src.services.email_ledger.memory_transaction", side_effect=OSError("disk full")):
+            await reply(self.session, "Y")
+            result = await task
+        self.assertEqual(result["status"], "sent")
+        self.assertIn("could not be saved", result["warning"])
 
 
 class SendEmailTests(AgentTestCase):
@@ -339,8 +476,7 @@ class AgentLoopTests(AgentTestCase):
         self.assertEqual(call["messages"][1], {"role": "user", "content": "Some notes"})
         self.assertEqual(
             [t["function"]["name"] for t in call["tools"]],
-            ["check_email_sent", "send_email_with_confirmation", "record_email_sent",
-             "create_calendar_event", "delete_calendar_event", "format_summary"],
+            ["send_email_with_confirmation", "create_calendar_event", "delete_calendar_event", "format_summary"],
         )
         self.assertEqual([e["type"] for e in await self.drain()], ["result", "done"])
 

@@ -2,12 +2,13 @@
 Dynamic architecture: an LLM agent that decides which tools to call.
 
 Instead of a fixed pipeline, GPT-4o receives the raw meeting notes and calls
-tools (check memory, email people, create/delete calendar events, summarise)
+tools (email people, create/delete calendar events, summarise)
 in whatever order the notes require. `MeetingAgent` runs that loop, dispatches
 each tool call to a handler, and streams progress to the browser as SSE events.
 The handlers stay thin: the actual work lives in `src.services`.
 """
 
+import asyncio
 import json
 import logging
 from typing import Any, Awaitable, Callable
@@ -17,15 +18,11 @@ import openai
 from src.agent.prompts import EMAIL_REVISION_PROMPT, SYSTEM_PROMPT
 from src.agent.tool_schemas import TOOLS
 from src.config import OPENAI_API_KEY
-from src.services import calendar_service, email_service
+from src.integrations.mcp_client import McpToolError
+from src.services import calendar_service, email_ledger, email_service
 from src.services.contacts import load_contacts
-from src.services.deduplication import (
-    DUPLICATE_SIMILARITY_THRESHOLD,
-    find_most_similar_email,
-    meeting_fingerprint,
-)
 from src.services.ics import generate_ics
-from src.services.memory import load_memory, save_memory
+from src.services.memory import memory_transaction
 from src.session import ask_email_confirmation, get_session
 
 logger = logging.getLogger(__name__)
@@ -46,9 +43,7 @@ class MeetingAgent:
         # Calendar events created by this agent run (used for email invites).
         self._events_created_this_run: list[dict] = []
         self._handlers: dict[str, ToolHandler] = {
-            "check_email_sent":             self._check_email_sent,
             "send_email_with_confirmation": self._send_email_with_confirmation,
-            "record_email_sent":            self._record_email_sent,
             "create_calendar_event":        self._create_calendar_event,
             "delete_calendar_event":        self._delete_calendar_event,
             "format_summary":               self._format_summary,
@@ -126,53 +121,38 @@ class MeetingAgent:
         if session:
             await session.sse_queue.put(event)
 
-    # ── Memory tools ──────────────────────────────────────────────────
-
-    async def _check_email_sent(self, args: dict) -> dict:
-        fingerprint = meeting_fingerprint(args.get("meeting_title"), args.get("meeting_date"))
-        best_score, best_match = find_most_similar_email(
-            load_memory()["sent_emails"], args["name"], fingerprint
-        )
-        already_sent = best_score >= DUPLICATE_SIMILARITY_THRESHOLD
-
-        return {
-            "already_sent": already_sent,
-            "similarity":   round(best_score, 2),
-            "name":         args["name"],
-            "reason":       "Similar meeting already processed" if already_sent else "No similar previous email found",
-            "best_match":   best_match,
-        }
-
-    async def _record_email_sent(self, args: dict) -> dict:
-        memory = load_memory()
-        memory["sent_emails"].append({
-            "name":          args["name"],
-            "meeting_title": args["meeting_title"],
-            "meeting_date":  args.get("meeting_date", ""),
-            # The fingerprint is derived from meeting_title + meeting_date when checking,
-            # exactly as for the check itself; the snapshot is kept for context only.
-            "snapshot": {
-                "attendees":     args.get("attendees", []),
-                "absent_people": args.get("absent_people", []),
-                "decisions":     args.get("decisions", []),
-                "action_items":  args.get("action_items", []),
-            },
-        })
-        save_memory(memory)
-        return {"status": "recorded", "name": args["name"]}
-
-    # ── Email tool (human in the loop) ────────────────────────────────
+    # ── Email tool (deduplication + human in the loop) ────────────────
 
     async def _send_email_with_confirmation(self, args: dict) -> dict:
+        """
+        Send one summary email, enforcing the duplicate rules in code:
+        check → (skip | human review → send → record). The LLM cannot skip
+        the check or forget the record: there is no separate tool for either.
+        """
+        name = args["recipient_name"]
+
+        with email_ledger.claim(name, args["meeting_title"], args["meeting_date"]) as claim:
+            if claim.duplicate:
+                return {
+                    "status":     "skipped",
+                    "name":       name,
+                    "reason":     claim.duplicate.reason,
+                    "detail":     claim.duplicate.explanation,
+                    "similarity": claim.duplicate.similarity,
+                }
+
+            address = load_contacts().get(name)
+            if not address:
+                return {"status": "failed", "reason": f"{name} not found in contacts"}
+
+            return await self._review_and_send(claim, args, address)
+
+    async def _review_and_send(self, claim: email_ledger.EmailClaim, args: dict, address: str) -> dict:
         """Ask the user to Send / Revise / Cancel; revise with the LLM until sent or cancelled."""
         name           = args["recipient_name"]
         recipient_type = args["recipient_type"]
         subject        = args["subject"]
         body           = args["body"]
-
-        address = load_contacts().get(name)
-        if not address:
-            return {"status": "failed", "reason": f"{name} not found in contacts"}
 
         while True:
             choice, feedback = await ask_email_confirmation(
@@ -180,9 +160,7 @@ class MeetingAgent:
             )
 
             if choice == "Y":
-                ics = self._next_meeting_invite(args)
-                await email_service.send_email(address, subject, body, ics_content=ics)
-                return {"status": "sent", "name": name, "to": address, "calendar_invite_attached": bool(ics)}
+                return await self._deliver(claim, address, subject, body, self._next_meeting_invite(args))
 
             if choice == "C":
                 return {"status": "cancelled_by_user", "name": name}
@@ -191,6 +169,44 @@ class MeetingAgent:
                 await self.emit({"type": "agent_thinking", "content": f"Revising email for {name}…"})
                 body = await self._revise_email(body, feedback)
             # Any other answer: show the same email again.
+
+    async def _deliver(self, claim: email_ledger.EmailClaim, address: str, subject: str, body: str, ics: str) -> dict:
+        """
+        Call the Gmail MCP server and record the outcome.
+
+        - Gmail confirms (status "sent")   → recorded as sent.
+        - Gmail reports an error           → nothing recorded: the email was not sent, a later run may retry.
+        - Anything else (connection lost, timeout, run cancelled mid-send, unexpected reply)
+          → the email may or may not have gone out: recorded as "unknown", so no run
+          re-sends it automatically. Sending twice is judged worse than not at all.
+        """
+        name = claim.name
+        unknown = {
+            "status": "unknown_outcome",
+            "name":   name,
+            "detail": email_ledger.EXPLANATIONS[email_ledger.OUTCOME_UNKNOWN],
+        }
+        try:
+            response = await email_service.send_email(address, subject, body, ics_content=ics)
+        except McpToolError as exc:
+            return {"status": "failed", "name": name, "reason": f"Gmail did not send the email: {exc}"}
+        except asyncio.CancelledError:
+            claim.record(email_ledger.UNKNOWN, to=address, subject=subject, error="run cancelled while sending")
+            raise
+        except Exception as exc:
+            logger.exception("Outcome of the email to %s is unknown", name)
+            claim.record(email_ledger.UNKNOWN, to=address, subject=subject, error=f"{type(exc).__name__}: {exc}")
+            return unknown
+
+        if not (isinstance(response, dict) and response.get("status") == "sent"):
+            claim.record(email_ledger.UNKNOWN, to=address, subject=subject, error="unexpected Gmail response")
+            return unknown
+
+        result = {"status": "sent", "name": name, "to": address, "calendar_invite_attached": bool(ics)}
+        if not claim.record(email_ledger.SENT, to=address, subject=subject, message_id=response.get("message_id")):
+            logger.error("Email to %s was sent but could not be recorded in memory", name)
+            result["warning"] = "Sent, but could not be saved to memory: a later run may not know it was sent."
+        return result
 
     async def _revise_email(self, body: str, feedback: str) -> str:
         response = await self.client.chat.completions.create(
@@ -237,9 +253,8 @@ class MeetingAgent:
 
         # Also persist it: the workflow's MemoryTool uses this list to skip known events.
         try:
-            memory = load_memory()
-            memory["created_calendar_events"].append(event)
-            save_memory(memory)
+            with memory_transaction() as memory:
+                memory["created_calendar_events"].append(event)
         except Exception:
             logger.warning("Could not cache the created event in memory", exc_info=True)
         return result

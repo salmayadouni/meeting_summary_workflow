@@ -168,7 +168,7 @@ class EmailSenderToolTests(OfflineTestCase):
         self.assertEqual(result, {"name": "Alice", "email": "alice@example.com", "status": "cancelled_by_user"})
         self.mcp.assert_not_awaited()
 
-    async def run_sender_node(self, *answers) -> dict:
+    async def run_sender_node(self, *answers, during_review=lambda: None) -> dict:
         """Run the EmailSenderNode as the pipeline does, answering each preview in turn."""
         self.temp_path.write_text(json.dumps({"extracted_data": EXTRACTED}), encoding="utf-8")
         session = UISession(session_id="conv")
@@ -186,6 +186,7 @@ class EmailSenderToolTests(OfflineTestCase):
                 preview.cancel()
                 await task
             await asyncio.sleep(0)
+            during_review()
             session.confirm_future.set_result({"answer": answer, "feedback": ""})
         return (await asyncio.wait_for(task, timeout=1))["email_result"]
 
@@ -206,6 +207,18 @@ class EmailSenderToolTests(OfflineTestCase):
 
         self.assertEqual(result["skipped"], [{"name": "Alice", "status": "already_sent"}])
         self.mcp.assert_not_awaited()
+
+    async def test_regression_memory_written_during_review_is_kept(self):
+        """Regression: the node saved the memory it had loaded before the (possibly minutes-long)
+        review, erasing anything another run wrote in the meantime."""
+        other_run = {"created_calendar_events": [{"title": "Team Sync"}],
+                     "sent_emails": [{"name": "Bob", "meeting_title": "Retro", "meeting_date": "2026-05-01"}]}
+
+        await self.run_sender_node("Y", during_review=lambda: self.write_memory(other_run))
+
+        memory = self.read_memory()
+        self.assertEqual(memory["created_calendar_events"], [{"title": "Team Sync"}])
+        self.assertEqual([e["name"] for e in memory["sent_emails"]], ["Bob", "Alice"])
 
 
 if __name__ == "__main__":

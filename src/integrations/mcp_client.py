@@ -20,6 +20,16 @@ from mcp.client.streamable_http import streamablehttp_client
 logger = logging.getLogger(__name__)
 
 
+class McpToolError(RuntimeError):
+    """
+    The MCP server ran the tool and reported that it failed.
+
+    Distinct from transport errors (connection lost, timeout...): here the server
+    answered, so the caller knows the outcome. For send_email it means the email
+    was not sent.
+    """
+
+
 async def call_mcp(server_url: str, tool_name: str, arguments: dict) -> dict | list:
     """
     Connect to an MCP server, call one tool, and return the parsed result.
@@ -33,7 +43,8 @@ async def call_mcp(server_url: str, tool_name: str, arguments: dict) -> dict | l
         Parsed JSON result from the tool (dict or list).
 
     Raises:
-        RuntimeError if the server returns an error or no content.
+        McpToolError (a RuntimeError) if the tool reports an error. Transport
+        problems (server down, connection lost, timeout) raise other exceptions.
     """
     async with streamablehttp_client(server_url) as (read, write, _):
         async with ClientSession(read, write) as session:
@@ -46,7 +57,7 @@ async def call_mcp(server_url: str, tool_name: str, arguments: dict) -> dict | l
     # inside them would reach the caller wrapped in an ExceptionGroup.
     if result.isError:
         error_text = result.content[0].text if result.content else "unknown error"
-        raise RuntimeError(f"MCP tool '{tool_name}' returned error: {error_text}")
+        raise McpToolError(f"MCP tool '{tool_name}' returned error: {error_text}")
 
     if not result.content:
         return {}

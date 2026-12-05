@@ -103,13 +103,11 @@ In the web version, the run's `conversation_id` is the UI session id, so `EmailS
 
 ### 2. Dynamic agent (web app): `src/api/` → `src/agent/`
 
-GPT-4o gets the raw notes, a system prompt and six tools, and decides which tools to call and in which order. `MeetingAgent` runs the loop and dispatches each call to a handler. The handlers delegate to `src/services`.
+GPT-4o gets the raw notes, a system prompt and four tools, and decides which tools to call and in which order. `MeetingAgent` runs the loop and dispatches each call to a handler. The handlers delegate to `src/services`.
 
 | Tool | What it does |
 |---|---|
-| `check_email_sent` | Duplicate check: same person, same date, similar title (see below) |
-| `send_email_with_confirmation` | Preview in the browser → Send / Revise / Cancel → Gmail (with `.ics` invite) |
-| `record_email_sent` | Record the email (person, meeting title and date, plus a snapshot for context) |
+| `send_email_with_confirmation` | Duplicate check → preview in the browser → Send / Revise / Cancel → Gmail (with `.ics` invite) → record the outcome |
 | `create_calendar_event` / `delete_calendar_event` | Google Calendar through MCP |
 | `format_summary` | Final summary shown in the UI |
 
@@ -129,6 +127,7 @@ sequenceDiagram
         L-->>G: tool calls
         G-->>B: SSE tool_call
         alt send_email_with_confirmation
+            G->>G: email_ledger.claim(): duplicate? → skipped (no preview)
             G-->>B: SSE confirm_email (preview)
             B->>A: POST /confirm {answer: Y | N + feedback | C}
             A->>G: resolve the pending Future
@@ -136,6 +135,7 @@ sequenceDiagram
                 G->>L: rewrite with feedback (gpt-4o-mini)
             end
             G->>M: send_email (+ .ics)
+            M-->>G: status sent → record "sent" (only now)
         end
         G-->>B: SSE tool_result
     end
@@ -149,6 +149,30 @@ recording, directly from the `meeting_title` and `meeting_date` stored for each 
 the person matches, the dates match (if both are known) and the titles are at least 75 % similar
 (`difflib`), which tolerates the LLM wording the title slightly differently. Attendees, decisions and
 tasks are deliberately not part of the fingerprint because they are phrased differently on every run.
+
+**Deduplication is enforced in code, not by the prompt.** The LLM decides *whom* to email and *what* to
+write; it no longer has `check_email_sent` / `record_email_sent` tools that it could forget, reorder or
+call with different arguments. `send_email_with_confirmation` runs a fixed sequence
+(`src/services/email_ledger.py`):
+
+1. **Claim**: check memory and the emails currently in progress. A duplicate returns `skipped`
+   immediately, with a reason, and the user is not asked anything. Otherwise the email is reserved
+   *in the same synchronous step* (no `await` in between), so two concurrent runs cannot both pass.
+2. **Review**: Send / Revise / Cancel, unchanged. Cancelling records nothing; a later run asks again.
+3. **Send and record**: the outcome decides what is written to `sent_emails`:
+
+| Gmail MCP outcome | Returned to the LLM | Recorded | A later run… |
+|---|---|---|---|
+| `{"status": "sent"}` | `sent` | `status: "sent"`, recipient, subject, Gmail message id, timestamp | skips (`already_sent`) |
+| Tool error reported by the server | `failed` | nothing: Gmail answered, the email was not sent | may retry |
+| Connection lost, timeout, unexpected reply, run cancelled mid-send | `unknown_outcome` | `status: "unknown"` + error | skips (`outcome_unknown`) and asks the user to check the Sent folder |
+| Sent, but the memory file cannot be written | `sent` + `warning` | nothing (logged) | may send again |
+
+4. **Release** the reservation, whatever happened (including cancellation).
+
+Memory writes go through `memory_transaction()`: re-read the file, append, write atomically
+(temp file + `os.replace`). The fixed workflow's sender now records the same way, so a long human
+review no longer overwrites memory written by another run with a stale copy.
 
 **Calendar invite.** The `.ics` is built from the `next_meeting_*` arguments. If the LLM omits the title
 or date, the agent uses the last event *it created in the same run*, never an older event from memory.
@@ -169,7 +193,7 @@ running in the background.
 | Framework | Graphite event-driven workflow | Plain OpenAI function-calling loop |
 | Email review | Terminal (CLI) or browser modal (pipeline UI) | Browser modal over SSE |
 | Email text | Composed by a dedicated LLM node | Written by the agent, revised on request |
-| Duplicate emails | Exact match on name + meeting title + date | Same name + same date + title similarity ≥ 0.75 |
+| Duplicate emails | Exact match on name + meeting title + date, checked in code | Same name + same date + title similarity ≥ 0.75, checked in code (`email_ledger`) |
 | Calendar invite in email | No (Meet link in the body) | Yes (`.ics` attachment) |
 | Strengths | Predictable, easy to test and reason about | Adapts to the notes (only calls the tools they require) |
 | Weaknesses | Every step always runs | Behaviour depends on the model following the prompt |
@@ -201,8 +225,9 @@ meeting_summary_workflow/
 │   │       ├── email_composer_tool.py
 │   │       └── email_sender_tool.py
 │   ├── services/                # framework-independent logic shared by both architectures
-│   │   ├── memory.py            # load/save company_memory.json
+│   │   ├── memory.py            # load/save company_memory.json (atomic writes, transactions)
 │   │   ├── deduplication.py     # normalisation, (date, title) fingerprints, similarity
+│   │   ├── email_ledger.py      # enforced email dedup: claim → record outcome → release
 │   │   ├── contacts.py          # contacts.json lookup
 │   │   ├── ics.py               # .ics invite generation
 │   │   ├── email_service.py     # send via Gmail MCP server
@@ -311,7 +336,7 @@ Every automated test is **offline**. A dummy API key is forced, data files are r
 
 | Category | Files | What is real | What is faked |
 |---|---|---|---|
-| Unit tests | `test_deduplication.py`, `test_ics.py` | pure functions | nothing needed |
+| Unit tests | `test_deduplication.py`, `test_ics.py`, `test_mcp_security.py` | pure functions, MCP server settings | nothing needed |
 | Mocked integration tests | `test_agent.py`, `test_api.py`, `test_workflow_tools.py`, `test_workflow_app.py` | agent loop and tool dispatch, both FastAPI servers and their UIs, SSE streams, session cleanup, the full Graphite pipeline, memory files | OpenAI clients, `call_mcp` |
 | MCP server tests | `test_calendar_server.py`, `test_gmail_server.py` | MCP tool code, MIME building, event-loop responsiveness | Google client (with simulated latency) |
 | Local protocol integration | `test_mcp_transport.py` | MCP client ↔ Calendar MCP server over streamable HTTP on localhost | Google client |
@@ -323,7 +348,7 @@ Tests named `test_regression_*` reproduce a bug that has since been fixed.
 1. Start both MCP servers and the web app, and paste the example notes below.
 2. Check that the email preview appears, then click Revise, then Send, and that the email arrives with an `invite.ics`.
 3. Check that the "Team Sync" event exists with a Meet link and that "Weekly Check-in" was deleted.
-4. Run the same notes again: the agent should report the emails as already sent.
+4. Run the same notes again: each email should come back `skipped` (`already_sent`) without a preview.
 5. Run `uv run python main.py notes.txt` and answer `Y` / `N` / `C` in the terminal.
 6. Start the pipeline UI (`uv run uvicorn src.api.workflow_app:app --port 8001`), open http://localhost:8001 with new notes, and review the email preview in the browser.
 
@@ -372,6 +397,13 @@ This is a prototype for a single user running locally, not a production service.
   summary arrives.
 - **Concurrent pipeline runs** (two tabs on the pipeline UI) share `temp_pipeline_data.json` and can interfere with each other.
 
+- **Email idempotency is best effort, not exactly-once.** Gmail's send API has no idempotency key, so
+  after a lost connection the app cannot know whether the email left; it then records `unknown` and
+  refuses to re-send until a human checks (the entry must be removed from `company_memory.json` to
+  retry). The in-flight reservation is per process: two *processes* (e.g. the CLI and the web app
+  at the same moment) are not protected from each other, and memory writes from separate processes
+  are not locked. A crash between Gmail's confirmation and the memory write loses the record, so the
+  email could be sent again.
 - **Duplicate detection is heuristic.** Character similarity handles reworded titles ("Binome team mtg" scores 0.88) but not reordered ones ("Team meeting (Binome)" scores 0.60, so the email would be sent again after human review). Two different meetings on the same day with near-identical titles would be treated as one. The CLI workflow uses a stricter exact match on name, title and date.
 - **120 s per agent event**, including the time the user takes to review an email. After that the run is cancelled and must be restarted.
 - If the LLM omits the next-meeting fields and sends emails *before* creating the calendar event (the order the system prompt asks for), those emails have no `.ics`.

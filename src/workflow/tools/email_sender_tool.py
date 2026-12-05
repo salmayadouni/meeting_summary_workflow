@@ -20,7 +20,7 @@ from src import config
 from src.config import OPENAI_API_KEY
 from src.services import email_service
 from src.services.contacts import load_contacts
-from src.services.memory import load_memory, save_memory
+from src.services.memory import load_memory, memory_transaction
 from src.session import ask_email_confirmation
 from src.workflow.tools.memory_tool import MemoryTool
 
@@ -170,8 +170,11 @@ Return only the email body.
             )
 
             if result.get("status") == "sent":
+                # Update this run's copy (later recipients) and the file, re-read first so
+                # that writes made by other runs during the review are not overwritten.
                 memory_tool.record_sent_email(memory, name, meeting_title, meeting_date)
-                save_memory(memory)
+                with memory_transaction() as current:
+                    memory_tool.record_sent_email(current, name, meeting_title, meeting_date)
 
                 return "sent", result
 
