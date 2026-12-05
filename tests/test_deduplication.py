@@ -2,7 +2,14 @@
 
 import unittest
 
-from src.services.deduplication import meeting_fingerprint, normalize_text, similarity
+from src.services.deduplication import (
+    find_most_similar_email,
+    fingerprint_similarity,
+    meeting_fingerprint,
+    normalize_date,
+    normalize_text,
+    similarity,
+)
 
 
 class NormalizeTextTests(unittest.TestCase):
@@ -27,31 +34,43 @@ class SimilarityTests(unittest.TestCase):
         self.assertAlmostEqual(similarity("team sync", "team synch"), similarity("team synch", "team sync"))
 
 
+class NormalizeDateTests(unittest.TestCase):
+    def test_written_formats_become_iso(self):
+        for value in ["2026-05-04", "May 4, 2026", "May 4th 2026", "May 4 2026", " 2026-05-04 "]:
+            with self.subTest(value=value):
+                self.assertEqual(normalize_date(value), "2026-05-04")
+
+    def test_unparseable_or_missing_date(self):
+        self.assertEqual(normalize_date("Next  Tuesday"), "next tuesday")
+        self.assertEqual(normalize_date(""), "")
+        self.assertEqual(normalize_date(None), "")
+
+
 class MeetingFingerprintTests(unittest.TestCase):
-    def test_combines_all_fields_in_order(self):
-        data = {
-            "meeting_title": "Sprint Review",
-            "attendees": ["Alice", "Bob"],
-            "absentees": ["Carol"],
-            "key_decisions": ["Ship v2"],
-            "action_items": ["Alice writes docs"],
-            "next_meeting": "Team Sync",
-        }
-        self.assertEqual(
-            meeting_fingerprint(data),
-            "sprint review alice bob carol ship v2 alice writes docs team sync",
-        )
+    def test_fingerprint_is_normalised_date_and_title(self):
+        self.assertEqual(meeting_fingerprint("  Sprint   Review — Q3 ", "May 4, 2026"), ("2026-05-04", "sprint review - q3"))
 
-    def test_missing_fields_reduce_to_title(self):
-        self.assertEqual(meeting_fingerprint({"meeting_title": "  Team   Sync "}), "team sync")
+    def test_same_meeting_written_differently_gives_same_fingerprint(self):
+        self.assertEqual(meeting_fingerprint("SPRINT review", "2026-05-04"),
+                         meeting_fingerprint("Sprint Review", "May 4th 2026"))
 
-    def test_empty_data(self):
-        self.assertEqual(meeting_fingerprint({}), "")
+    def test_different_known_dates_never_match(self):
+        self.assertEqual(fingerprint_similarity(("2026-05-04", "sync"), ("2026-05-11", "sync")), 0.0)
 
-    def test_same_meeting_gives_same_fingerprint(self):
-        a = {"meeting_title": "Sync", "attendees": ["Alice"]}
-        b = {"meeting_title": "SYNC", "attendees": ["alice"]}
-        self.assertEqual(meeting_fingerprint(a), meeting_fingerprint(b))
+    def test_unknown_date_falls_back_to_title(self):
+        self.assertEqual(fingerprint_similarity(("", "sync"), ("2026-05-11", "sync")), 1.0)
+
+    def test_find_most_similar_email_filters_by_person(self):
+        emails = [
+            {"name": "Bob", "meeting_title": "Sync", "meeting_date": "2026-05-04"},
+            {"name": "Alice", "meeting_title": "Retro", "meeting_date": "2026-05-04"},
+            {"name": "alice", "meeting_title": "Sync", "meeting_date": "2026-05-04"},
+        ]
+        score, match = find_most_similar_email(emails, "Alice ", ("2026-05-04", "sync"))
+        self.assertEqual((score, match), (1.0, emails[2]))
+
+    def test_no_email_for_person(self):
+        self.assertEqual(find_most_similar_email([], "Alice", ("2026-05-04", "sync")), (0, None))
 
 
 if __name__ == "__main__":

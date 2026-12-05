@@ -62,58 +62,95 @@ class AgentTestCase(OfflineTestCase):
         self.agent = MeetingAgent(session_id=self.session.session_id)
 
 
+# What the LLM typically passes to record_email_sent after a successful send.
+FULL_RECORD = {
+    "name": "Alice",
+    "meeting_title": "Binome team meeting",
+    "meeting_date": "2026-05-04",
+    "attendees": ["Alice", "Robin"],
+    "absent_people": ["Casey"],
+    "decisions": ["Split the demo presentation in two parts"],
+    "action_items": ["Robin: slides by May 7", "Casey: pipeline docs by May 6"],
+}
+
+
 class CheckAndRecordEmailTests(AgentTestCase):
-    async def test_no_previous_email(self):
-        result = await self.agent._execute(
-            "check_email_sent", {"name": "Alice", "meeting_title": "Sprint Review", "meeting_date": "2026-05-04"}
+    async def record(self, **overrides) -> dict:
+        return await self.agent._execute("record_email_sent", {**FULL_RECORD, **overrides})
+
+    async def check(self, name="Alice", title="Binome team meeting", date="2026-05-04") -> dict:
+        return await self.agent._execute(
+            "check_email_sent", {"name": name, "meeting_title": title, "meeting_date": date}
         )
+
+    async def test_no_previous_email(self):
+        result = await self.check()
         self.assertFalse(result["already_sent"])
         self.assertEqual(result["similarity"], 0)
         self.assertIsNone(result["best_match"])
 
-    async def test_record_then_check_detects_duplicate(self):
-        record = await self.agent._execute(
-            "record_email_sent", {"name": "Alice", "meeting_title": "Sprint Review", "meeting_date": "2026-05-04"}
-        )
-        self.assertEqual(record, {"status": "recorded", "name": "Alice"})
+    async def test_record_persists_meeting_and_snapshot(self):
+        self.assertEqual(await self.record(), {"status": "recorded", "name": "Alice"})
 
         stored = self.read_memory()["sent_emails"][0]
-        self.assertEqual(stored["fingerprint"], "sprint review")
-        self.assertEqual(stored["snapshot"]["attendees"], [])
+        self.assertEqual(stored["meeting_title"], "Binome team meeting")
+        self.assertEqual(stored["meeting_date"], "2026-05-04")
+        self.assertEqual(stored["snapshot"]["absent_people"], ["Casey"])
 
-        result = await self.agent._execute(
-            "check_email_sent", {"name": "alice ", "meeting_title": "Sprint Review", "meeting_date": "2026-05-04"}
-        )
+    # ── identical meeting ────────────────────────────────────────────
+
+    async def test_regression_identical_meeting_is_detected(self):
+        """Regression: the record's fingerprint included attendees/decisions/tasks while the
+        check (name, title, date only) did not, so the same meeting scored ~0.25 and was missed."""
+        await self.record()
+        result = await self.check(name=" alice ")
+
         self.assertTrue(result["already_sent"])
         self.assertEqual(result["similarity"], 1.0)
         self.assertEqual(result["reason"], "Similar meeting already processed")
 
+    # ── reformulated notes of the same meeting ───────────────────────
+
+    async def test_reformulated_title_or_date_is_still_the_same_meeting(self):
+        await self.record()
+        variants = [
+            ("Binome Team Meeting", "2026-05-04"),           # casing
+            ("Binome team meeting — May 4", "2026-05-04"),   # extra words
+            ("Binome weekly team meeting", "2026-05-04"),    # inserted word
+            ("Binome team mtg", "May 4, 2026"),              # abbreviation + written date
+            ("Binome team meeting", "May 4th 2026"),         # ordinal date
+        ]
+        for title, date in variants:
+            with self.subTest(title=title, date=date):
+                self.assertTrue((await self.check(title=title, date=date))["already_sent"])
+
+    # ── genuinely different meetings ─────────────────────────────────
+
+    async def test_regression_same_title_on_another_day_is_a_different_meeting(self):
+        """Regression: the date was ignored, so a recurring meeting was only ever emailed once."""
+        await self.record()
+        self.assertFalse((await self.check(date="2026-05-11"))["already_sent"])
+
+    async def test_different_meeting_on_the_same_day_is_not_a_duplicate(self):
+        await self.record(meeting_title="Sprint Planning")
+        self.assertFalse((await self.check(title="Design Review"))["already_sent"])
+
     async def test_other_person_is_not_a_duplicate(self):
-        await self.agent._execute(
-            "record_email_sent", {"name": "Alice", "meeting_title": "Sprint Review", "meeting_date": "2026-05-04"}
-        )
-        result = await self.agent._execute(
-            "check_email_sent", {"name": "Bob", "meeting_title": "Sprint Review", "meeting_date": "2026-05-04"}
-        )
-        self.assertFalse(result["already_sent"])
+        await self.record()
+        self.assertFalse((await self.check(name="Bob"))["already_sent"])
 
-    async def test_different_meeting_is_not_a_duplicate(self):
-        await self.agent._execute(
-            "record_email_sent", {"name": "Alice", "meeting_title": "Sprint Review", "meeting_date": "2026-05-04"}
-        )
-        result = await self.agent._execute(
-            "check_email_sent", {"name": "Alice", "meeting_title": "Budget Planning", "meeting_date": "2026-06-01"}
-        )
-        self.assertFalse(result["already_sent"])
+    # ── memory written by older versions / the CLI workflow ──────────
 
-    async def test_legacy_entries_without_fingerprint_are_rebuilt_from_snapshot(self):
+    async def test_existing_memory_entries_are_matched_on_title_and_date(self):
         self.write_memory({"sent_emails": [
-            {"name": "Alice", "meeting_title": "Sprint Review", "snapshot": {}},
-        ], "created_calendar_events": []})
-        result = await self.agent._execute(
-            "check_email_sent", {"name": "Alice", "meeting_title": "Sprint Review", "meeting_date": "2026-05-04"}
-        )
-        self.assertTrue(result["already_sent"])
+            # old agent entry: content-based fingerprint, now ignored
+            {"name": "Alice", "meeting_title": "Binome team meeting", "meeting_date": "2026-05-04",
+             "fingerprint": "binome team meeting alice robin casey split the demo", "snapshot": {}},
+            # CLI workflow entry
+            {"name": "Bob", "meeting_title": "Binome team meeting", "meeting_date": "2026-05-04"},
+        ]})
+        self.assertTrue((await self.check(name="Alice"))["already_sent"])
+        self.assertTrue((await self.check(name="Bob"))["already_sent"])
 
 
 class SendEmailTests(AgentTestCase):

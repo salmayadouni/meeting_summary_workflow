@@ -17,7 +17,7 @@ _DATE_FORMATS = [
 ]
 
 
-def _parse_datetime(date_str: str, time_str: str) -> datetime | None:
+def parse_datetime(date_str: str, time_str: str) -> datetime | None:
     """Parse "2026-05-21", "May 21, 2026", "May 21st 2026"... with an optional HH:MM time."""
     date_clean = re.sub(r"(\d+)(st|nd|rd|th)", r"\1", date_str).strip()
 
@@ -32,7 +32,7 @@ def _parse_datetime(date_str: str, time_str: str) -> datetime | None:
 
 def generate_ics(title: str, date_str: str, time_str: str, location: str) -> str:
     """Return a one-hour VEVENT invite with a 15-minute reminder, or "" if the date cannot be parsed."""
-    dt = _parse_datetime(date_str, time_str)
+    dt = parse_datetime(date_str, time_str)
     if dt is None:
         return ""
 

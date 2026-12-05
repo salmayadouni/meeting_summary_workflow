@@ -22,7 +22,6 @@ from src.services.contacts import load_contacts
 from src.services.deduplication import (
     DUPLICATE_SIMILARITY_THRESHOLD,
     find_most_similar_email,
-    fingerprint_fields,
     meeting_fingerprint,
 )
 from src.services.ics import generate_ics
@@ -128,7 +127,7 @@ class MeetingAgent:
     # ── Memory tools ──────────────────────────────────────────────────
 
     async def _check_email_sent(self, args: dict) -> dict:
-        fingerprint = meeting_fingerprint(fingerprint_fields(args, next_meeting=args.get("next_meeting", "")))
+        fingerprint = meeting_fingerprint(args.get("meeting_title"), args.get("meeting_date"))
         best_score, best_match = find_most_similar_email(
             load_memory()["sent_emails"], args["name"], fingerprint
         )
@@ -148,7 +147,8 @@ class MeetingAgent:
             "name":          args["name"],
             "meeting_title": args["meeting_title"],
             "meeting_date":  args.get("meeting_date", ""),
-            "fingerprint":   meeting_fingerprint(fingerprint_fields(args)),
+            # The fingerprint is derived from meeting_title + meeting_date when checking,
+            # exactly as for the check itself; the snapshot is kept for context only.
             "snapshot": {
                 "attendees":     args.get("attendees", []),
                 "absent_people": args.get("absent_people", []),

@@ -2,13 +2,16 @@
 Text normalisation and duplicate-email detection.
 
 The agent decides whether a person was already emailed about a meeting by
-comparing a "fingerprint" (normalised text of the meeting's key fields) with
-the fingerprints stored in memory, using fuzzy string similarity.
+comparing the meeting's fingerprint (date + title) with those of the emails
+recorded in memory: same person, same date and similar title (fuzzy match,
+to tolerate the LLM wording the title slightly differently).
 """
 
 from difflib import SequenceMatcher
 
-# Minimum similarity between two fingerprints for an email to count as already sent.
+from src.services.ics import parse_datetime
+
+# Minimum title similarity (same person, same date) for an email to count as already sent.
 DUPLICATE_SIMILARITY_THRESHOLD = 0.75
 
 
@@ -27,51 +30,43 @@ def similarity(a: str, b: str) -> float:
     return SequenceMatcher(None, a.lower().strip(), b.lower().strip()).ratio()
 
 
-def meeting_fingerprint(data: dict) -> str:
-    """Normalised text built from a meeting's title, people, decisions, tasks and next meeting."""
-    parts = [
-        data.get("meeting_title", ""),
-        " ".join(data.get("attendees", [])),
-        " ".join(data.get("absentees", [])),
-        " ".join(data.get("key_decisions", [])),
-        " ".join(data.get("action_items", [])),
-        data.get("next_meeting", ""),
-    ]
-    return normalize_text(" ".join(parts))
+def normalize_date(value: str | None) -> str:
+    """ISO date (YYYY-MM-DD) for "2026-05-04", "May 4, 2026", "May 4th 2026"...; normalised text otherwise."""
+    parsed = parse_datetime(value or "", "")
+    return parsed.date().isoformat() if parsed else normalize_text(value or "")
 
 
-def fingerprint_fields(source: dict, next_meeting: str = "") -> dict:
+def meeting_fingerprint(meeting_title: str | None, meeting_date: str | None) -> tuple[str, str]:
     """
-    Map agent tool arguments (or a stored snapshot) onto the fields used by
-    `meeting_fingerprint`.
+    Identity of a meeting: (normalised date, normalised title).
+
+    Built from the same two fields when checking and when recording, so a
+    meeting is always represented the same way. Attendees, decisions and tasks
+    are deliberately left out: the LLM may phrase them differently every time.
     """
-    return {
-        "meeting_title": source.get("meeting_title", ""),
-        "attendees":     source.get("attendees", []),
-        "absentees":     source.get("absent_people", []),
-        "key_decisions": source.get("decisions", []),
-        "action_items":  source.get("action_items", []),
-        "next_meeting":  next_meeting,
-    }
+    return normalize_date(meeting_date), normalize_text(meeting_title or "")
 
 
-def stored_fingerprint(entry: dict) -> str:
-    """Fingerprint of a `sent_emails` memory entry, rebuilt from its snapshot for older entries."""
-    if entry.get("fingerprint"):
-        return entry["fingerprint"]
-    snapshot = entry.get("snapshot", {})
-    return meeting_fingerprint(fingerprint_fields({**snapshot, "meeting_title": entry.get("meeting_title", "")}))
+def fingerprint_similarity(a: tuple[str, str], b: tuple[str, str]) -> float:
+    """0 for meetings on two different known dates, otherwise the similarity of their titles."""
+    (date_a, title_a), (date_b, title_b) = a, b
+    if date_a and date_b and date_a != date_b:
+        return 0.0
+    return similarity(title_a, title_b)
 
 
-def find_most_similar_email(sent_emails: list[dict], name: str, fingerprint: str) -> tuple[float, dict | None]:
-    """Return (best similarity score, best matching entry) among the emails sent to `name`."""
+def find_most_similar_email(
+    sent_emails: list[dict], name: str, fingerprint: tuple[str, str]
+) -> tuple[float, dict | None]:
+    """Return (best score, best matching entry) among the emails already sent to `name`."""
     best_score: float = 0
     best_match = None
 
     for entry in sent_emails:
         if normalise(entry.get("name", "")) != normalise(name):
             continue
-        score = similarity(fingerprint, stored_fingerprint(entry))
+        stored = meeting_fingerprint(entry.get("meeting_title"), entry.get("meeting_date"))
+        score = fingerprint_similarity(fingerprint, stored)
         if score > best_score:
             best_score, best_match = score, entry
 
