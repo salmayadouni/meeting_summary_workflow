@@ -10,7 +10,7 @@ from grafi.common.models.invoke_context import InvokeContext
 from grafi.common.models.message import Message, Messages
 from grafi.tools.tool import Tool
 
-from config import MEMORY_FILE
+from src.config import MEMORY_FILE
 
 
 logger = logging.getLogger(__name__)

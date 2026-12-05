@@ -10,26 +10,24 @@ so the suite can never modify personal data or contact Google services.
 
 import json
 import logging
-import os
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-os.environ.setdefault("OPENAI_API_KEY", "sk-test-not-a-real-key")
 logging.disable(logging.CRITICAL)  # expected-error tests would otherwise print tracebacks
 
 # Module attributes holding data-file paths, and the MCP entry points to stub.
 PATH_TARGETS = {
-    "memory":   ["agent.MEMORY_FILE", "tools.memory_tool.MEMORY_FILE"],
-    "contacts": ["agent.CONTACTS_FILE", "tools.email_sender_tool_mcp.CONTACTS_FILE"],
-    "temp":     ["tools.calendar_tool_mcp.TEMP_FILE", "tools.email_sender_tool_mcp.TEMP_FILE"],
+    "memory":   ["src.agent.meeting_agent.MEMORY_FILE", "src.workflow.tools.memory_tool.MEMORY_FILE"],
+    "contacts": ["src.agent.meeting_agent.CONTACTS_FILE", "src.workflow.tools.email_sender_tool.CONTACTS_FILE"],
+    "temp":     ["src.workflow.tools.calendar_tool.TEMP_FILE", "src.workflow.tools.email_sender_tool.TEMP_FILE"],
 }
 MCP_TARGETS = [
-    "agent.call_mcp",
-    "tools.calendar_tool_mcp.call_mcp",
-    "tools.email_sender_tool_mcp.call_mcp",
+    "src.agent.meeting_agent.call_mcp",
+    "src.workflow.tools.calendar_tool.call_mcp",
+    "src.workflow.tools.email_sender_tool.call_mcp",
 ]
 
 

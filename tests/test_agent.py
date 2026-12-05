@@ -7,8 +7,8 @@ The OpenAI client and the MCP client are always replaced by fakes.
 import asyncio
 import unittest
 
-from agent import MeetingAgent
-from ui_context import UISession, sessions
+from src.agent.meeting_agent import MeetingAgent
+from src.session import UISession, sessions
 
 from tests.helpers import (
     OfflineTestCase,

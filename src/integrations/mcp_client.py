@@ -2,7 +2,7 @@
 mcp_client.py — Thin async helper for calling tools on a FastMCP server.
 
 Usage:
-    from mcp_client import call_mcp
+    from src.integrations.mcp_client import call_mcp
 
     result = await call_mcp("http://localhost:8082/mcp", "create_calendar_event", {
         "title": "Sprint Review",

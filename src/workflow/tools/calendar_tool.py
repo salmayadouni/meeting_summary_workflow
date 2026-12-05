@@ -14,8 +14,8 @@ from grafi.common.models.message import Message, Messages
 from grafi.tools.tool import Tool
 from openinference.semconv.trace import OpenInferenceSpanKindValues
 
-from config import TEMP_FILE
-from mcp_client import call_mcp
+from src.config import TEMP_FILE
+from src.integrations.mcp_client import call_mcp
 
 logger = logging.getLogger(__name__)
 

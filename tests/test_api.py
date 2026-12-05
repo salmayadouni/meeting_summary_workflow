@@ -7,11 +7,10 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-import tests.helpers  # noqa: F401  (sets a dummy OPENAI_API_KEY)
-from app import app
-from ui_context import UISession, sessions
+from src.api.app import app
+from src.session import UISession, sessions
 
-AGENT_CLASS_TARGET = "agent.MeetingAgent"
+AGENT_CLASS_TARGET = "src.agent.meeting_agent.MeetingAgent"
 
 
 def parse_sse(body: str) -> list[dict]:

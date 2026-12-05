@@ -11,9 +11,9 @@ from grafi.common.models.invoke_context import InvokeContext
 from grafi.common.models.message import Message, Messages
 from grafi.tools.tool import Tool
 
-from mcp_client import call_mcp
-from config import CONTACTS_FILE, OPENAI_API_KEY, TEMP_FILE
-from tools.memory_tool import MemoryTool
+from src.config import CONTACTS_FILE, OPENAI_API_KEY, TEMP_FILE
+from src.integrations.mcp_client import call_mcp
+from src.workflow.tools.memory_tool import MemoryTool
 
 
 logger = logging.getLogger(__name__)
@@ -96,7 +96,7 @@ class EmailSenderTool(Tool):
         session = None
         if session_id:
             try:
-                from ui_context import sessions
+                from src.session import sessions
                 session = sessions.get(session_id)
             except ImportError:
                 pass

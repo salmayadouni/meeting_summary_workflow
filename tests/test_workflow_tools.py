@@ -12,11 +12,11 @@ import unittest
 from grafi.common.models.invoke_context import InvokeContext
 from grafi.common.models.message import Message
 
-from tools.calendar_tool_mcp import GoogleCalendarTool
-from tools.email_composer_tool import EmailComposerTool
-from tools.email_sender_tool_mcp import EmailSenderTool
-from tools.memory_tool import MemoryTool
-from ui_context import UISession, sessions
+from src.workflow.tools.calendar_tool import GoogleCalendarTool
+from src.workflow.tools.email_composer_tool import EmailComposerTool
+from src.workflow.tools.email_sender_tool import EmailSenderTool
+from src.workflow.tools.memory_tool import MemoryTool
+from src.session import UISession, sessions
 
 from tests.helpers import OfflineTestCase
 

@@ -5,12 +5,9 @@ from grafi.topics.topic_impl.output_topic import OutputTopic
 from grafi.topics.topic_impl.topic import Topic
 from grafi.workflows.impl.event_driven_workflow import EventDrivenWorkflow
 
-from config import OPENAI_API_KEY
-from prompts import EXTRACTOR_PROMPT, FORMATTER_PROMPT
-from tools.calendar_tool_mcp import GoogleCalendarTool
-from tools import EmailComposerTool
-from tools.email_sender_tool_mcp import EmailSenderTool
-from tools import MemoryTool
+from src.config import OPENAI_API_KEY
+from src.workflow.prompts import EXTRACTOR_PROMPT, FORMATTER_PROMPT
+from src.workflow.tools import EmailComposerTool, EmailSenderTool, GoogleCalendarTool, MemoryTool
 
 
 

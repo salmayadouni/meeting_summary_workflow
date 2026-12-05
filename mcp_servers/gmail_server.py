@@ -18,7 +18,7 @@ from mcp.server.fastmcp import FastMCP
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from auth import get_google_credentials      # noqa: E402
+from src.integrations.google_auth import get_google_credentials  # noqa: E402
 from googleapiclient.discovery import build  # noqa: E402
 
 mcp = FastMCP("Gmail MCP Server")

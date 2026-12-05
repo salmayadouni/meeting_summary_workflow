@@ -7,13 +7,12 @@ from loguru import logger
 
 from grafi.common.models.message import Message
 from grafi.common.models.invoke_context import InvokeContext
-from tools.memory_tool import MemoryTool
 from grafi.common.events.topic_events.publish_to_topic_event import PublishToTopicEvent
 
 logging.getLogger("grafi").setLevel(logging.WARNING)
 logger.disable("grafi")
 
-from workflow import workflow, input_topic
+from src.workflow.pipeline import input_topic, workflow
 
 
 def read_from_file(path: str) -> str:

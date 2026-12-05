@@ -16,8 +16,8 @@ from mcp.server.fastmcp import FastMCP
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from auth import get_google_credentials          
-from config import CONTACTS_FILE                 
+from src.integrations.google_auth import get_google_credentials
+from src.config import CONTACTS_FILE
 from googleapiclient.discovery import build      
 
 mcp = FastMCP("Google Calendar MCP Server")

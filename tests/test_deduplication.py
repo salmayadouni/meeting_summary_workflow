@@ -2,7 +2,7 @@
 
 import unittest
 
-from agent import meeting_fingerprint, normalize_text, similarity
+from src.agent.meeting_agent import meeting_fingerprint, normalize_text, similarity
 
 
 class NormalizeTextTests(unittest.TestCase):

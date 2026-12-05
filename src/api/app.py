@@ -12,11 +12,11 @@ from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from ui_context import UISession, sessions
+from src.session import UISession, sessions
 
 app = FastAPI(title="Meeting Workflow Agent", version="2.0.0")
 
-static_dir = Path(__file__).parent / "static"
+static_dir = Path(__file__).resolve().parents[2] / "frontend"
 static_dir.mkdir(exist_ok=True)
 app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
 
@@ -82,7 +82,7 @@ async def run_workflow(request: RunRequest):
         try:
             yield f"data: {json.dumps({'type': 'session', 'session_id': session_id})}\n\n"
 
-            from agent import MeetingAgent
+            from src.agent.meeting_agent import MeetingAgent
             agent = MeetingAgent(session_id=session_id)
 
             # Run the agent as a background task so we can drain the queue

@@ -12,8 +12,8 @@ import os
 
 import openai
 
-from config import OPENAI_API_KEY, CONTACTS_FILE, MEMORY_FILE
-from mcp_client import call_mcp
+from src.config import OPENAI_API_KEY, CONTACTS_FILE, MEMORY_FILE
+from src.integrations.mcp_client import call_mcp
 from difflib import SequenceMatcher
 
 logger = logging.getLogger(__name__)
@@ -278,7 +278,7 @@ class MeetingAgent:
     async def _session(self):
         if not self.session_id:
             return None
-        from ui_context import sessions
+        from src.session import sessions
         return sessions.get(self.session_id)
 
     async def emit(self, event: dict) -> None:
