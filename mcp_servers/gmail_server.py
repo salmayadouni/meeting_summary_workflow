@@ -6,6 +6,7 @@ Run from the project root with:
     uv run python mcp_servers/gmail_server.py
 """
 
+import asyncio
 import base64
 import os
 import sys
@@ -46,7 +47,8 @@ async def send_email(
         body:        Plain-text email body.
         ics_content: Optional iCalendar (.ics) file content to attach.
     """
-    service = _service()
+    # Blocking Google client calls run in a worker thread (see calendar_server.py).
+    service = await asyncio.to_thread(_service)
 
     message = MIMEMultipart("mixed")
     message["to"]      = to_address
@@ -61,10 +63,10 @@ async def send_email(
         message.attach(ics_part)
 
     raw    = base64.urlsafe_b64encode(message.as_bytes()).decode()
-    result = service.users().messages().send(
+    result = await asyncio.to_thread(service.users().messages().send(
         userId="me",
         body={"raw": raw},
-    ).execute()
+    ).execute)
 
     return {
         "message_id":    result.get("id"),

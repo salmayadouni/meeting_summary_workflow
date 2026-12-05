@@ -8,8 +8,10 @@ Every test that touches the filesystem, MCP servers or OpenAI goes through
 so the suite can never modify personal data or contact Google services.
 """
 
+import asyncio
 import json
 import logging
+import time
 import tempfile
 import unittest
 from pathlib import Path
@@ -75,3 +77,26 @@ def fake_openai_client(*responses) -> SimpleNamespace:
     """An AsyncOpenAI stand-in whose chat.completions.create returns `responses` in order."""
     create = AsyncMock(side_effect=list(responses))
     return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+
+
+async def max_loop_stall(coro) -> tuple[object, float]:
+    """Run `coro` next to a 10 ms heartbeat; return its result and the longest time without a beat."""
+    gaps: list[float] = []
+    last_beat = time.perf_counter()
+
+    async def heartbeat():
+        nonlocal last_beat
+        while True:
+            await asyncio.sleep(0.01)
+            now = time.perf_counter()
+            gaps.append(now - last_beat)
+            last_beat = now
+
+    beat = asyncio.create_task(heartbeat())
+    await asyncio.sleep(0)
+    try:
+        result = await coro
+    finally:
+        gaps.append(time.perf_counter() - last_beat)  # a fully blocking call never lets a beat run
+        beat.cancel()
+    return result, max(gaps)
