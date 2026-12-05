@@ -29,12 +29,14 @@ services, memory and MCP integrations.
 ```mermaid
 flowchart LR
     subgraph Clients
-        UI["Web UI<br/>frontend/index.html"]
+        UI["Agent web UI :8000<br/>frontend/agent/"]
+        PUI["Pipeline web UI :8001<br/>frontend/workflow/"]
         CLI["Terminal<br/>main.py"]
     end
 
     subgraph Backend["src/"]
-        API["FastAPI + SSE<br/>api/app.py"]
+        API["Agent server<br/>api/app.py"]
+        WAPI["Workflow server<br/>api/workflow_app.py"]
         AGENT["Dynamic agent<br/>agent/meeting_agent.py"]
         WF["Fixed pipeline<br/>workflow/pipeline.py"]
         SVC["Shared services<br/>memory · deduplication · contacts<br/>ics · email · calendar"]
@@ -52,12 +54,14 @@ flowchart LR
     FILES[("JSON files<br/>memory · contacts")]
 
     UI -- "POST /run (SSE)<br/>POST /confirm" --> API --> AGENT
+    PUI -- "POST /run (SSE)<br/>POST /confirm" --> WAPI --> WF
     CLI --> WF
     AGENT --> SVC
     WF --> SVC
     AGENT --> SES
     WF --> SES
     SES -. "SSE events" .-> API
+    SES -. "SSE events" .-> WAPI
     AGENT --> OPENAI
     WF --> OPENAI
     SVC --> FILES
@@ -68,7 +72,17 @@ flowchart LR
     GM --> GOOGLE
 ```
 
-### 1. Fixed workflow (CLI): `main.py` → `src/workflow/`
+There are **two web interfaces**, one per architecture, each served by its own FastAPI server.
+Both UIs call the same paths (`/run`, `/confirm/{id}`), so the servers run on different ports.
+
+| Interface | File | Server | Port | Architecture |
+|---|---|---|---|---|
+| Agent UI: chat layout with history sidebar, live "thinking" and tool-call cards | `frontend/agent/index.html` | `src/api/app.py` | 8000 | dynamic agent |
+| Pipeline UI: input panel, six-node pipeline panel, summary output | `frontend/workflow/index.html` | `src/api/workflow_app.py` | 8001 | fixed workflow |
+
+Both show the same Send / Revise / Cancel email preview and share `/health` and `/confirm` (`src/api/common.py`).
+
+### 1. Fixed workflow (CLI or pipeline web UI): `main.py` / `src/api/workflow_app.py` → `src/workflow/`
 
 A Graphite (`grafi`) `EventDrivenWorkflow`. Six nodes run in a fixed order; each one subscribes to a topic and publishes to the next.
 
@@ -78,12 +92,14 @@ flowchart TD
     E -- extracted_topic --> M["MemoryNode<br/>store decisions/tasks, skip known events"]
     M -- memory_topic --> C["CalendarNode<br/>create events + next meeting, delete cancelled"]
     C -- calendar_topic --> EC["EmailComposerNode<br/>GPT-4o, one email per person"]
-    EC -- composed_topic --> ES["EmailSenderNode<br/>terminal review Y / N / C, send"]
+    EC -- composed_topic --> ES["EmailSenderNode<br/>review Y / N / C (terminal or browser), send"]
     ES -- email_topic --> F["FormatterNode<br/>GPT-4o → chat-ready summary"]
-    F --> OUT([summary printed])
+    F --> OUT([summary: terminal or web UI])
 ```
 
 `CalendarNode` also writes `temp_pipeline_data.json`, which `EmailSenderNode` reads to get the extracted data (title, date) that is no longer in its input message.
+
+In the web version, the run's `conversation_id` is the UI session id, so `EmailSenderNode` sends its previews to that browser tab instead of the terminal. Unlike the agent server, there is no per-event timeout: the user can take as long as needed to review an email. Closing the tab cancels the run.
 
 ### 2. Dynamic agent (web app): `src/api/` → `src/agent/`
 
@@ -148,10 +164,10 @@ running in the background.
 
 | | Fixed workflow | Dynamic agent |
 |---|---|---|
-| Entry point | `python main.py [notes.txt]` | `uvicorn src.api.app:app` + browser |
+| Entry points | `python main.py [notes.txt]`, or `uvicorn src.api.workflow_app:app --port 8001` + browser | `uvicorn src.api.app:app` + browser |
 | Control flow | Hard-coded node order | Decided by the LLM at run time |
 | Framework | Graphite event-driven workflow | Plain OpenAI function-calling loop |
-| Email review | Terminal | Browser modal over SSE |
+| Email review | Terminal (CLI) or browser modal (pipeline UI) | Browser modal over SSE |
 | Email text | Composed by a dedicated LLM node | Written by the agent, revised on request |
 | Duplicate emails | Exact match on name + meeting title + date | Same name + same date + title similarity ≥ 0.75 |
 | Calendar invite in email | No (Meet link in the body) | Yes (`.ics` attachment) |
@@ -167,9 +183,11 @@ meeting_summary_workflow/
 ├── main.py                      # CLI entry point → fixed workflow
 ├── src/
 │   ├── config.py                # file paths, MCP URLs/ports, OAuth scopes, API key (.env)
-│   ├── session.py               # UI session registry + Send/Revise/Cancel confirmation (browser or terminal)
+│   ├── session.py               # UI sessions, run cleanup, Send/Revise/Cancel confirmation (browser or terminal)
 │   ├── api/
-│   │   └── app.py               # FastAPI: serves the UI, /run (SSE), /confirm, /health
+│   │   ├── app.py               # agent server (:8000): agent UI, /run (SSE)
+│   │   ├── workflow_app.py      # workflow server (:8001): pipeline UI, /run (SSE)
+│   │   └── common.py            # shared: /health, /confirm, request models, SSE format
 │   ├── agent/                   # dynamic architecture
 │   │   ├── meeting_agent.py     # MeetingAgent: LLM loop + tool dispatch
 │   │   ├── prompts.py           # system prompt, email-revision prompt
@@ -195,7 +213,9 @@ meeting_summary_workflow/
 ├── mcp_servers/
 │   ├── calendar_server.py       # FastMCP server → Google Calendar API (port 8082)
 │   └── gmail_server.py          # FastMCP server → Gmail API (port 8083)
-├── frontend/index.html          # single-page UI (vanilla JS, SSE)
+├── frontend/
+│   ├── agent/index.html         # agent UI (vanilla JS, SSE)
+│   └── workflow/index.html      # pipeline UI (vanilla JS, SSE)
 ├── tests/                       # offline unittest suite
 ├── pyproject.toml / uv.lock    # dependencies (single source of truth) / exact locked versions
 └── .env.example
@@ -255,12 +275,21 @@ uv run python mcp_servers/calendar_server.py
 uv run python mcp_servers/gmail_server.py
 ```
 
-**Web app (dynamic agent):**
+**Agent web UI (dynamic agent):**
 
 ```bash
-uv run uvicorn src.api.app:app --reload
+uv run uvicorn src.api.app:app --port 8000
 # open http://localhost:8000
 ```
+
+**Pipeline web UI (fixed workflow):**
+
+```bash
+uv run uvicorn src.api.workflow_app:app --port 8001
+# open http://localhost:8001
+```
+
+Both can run at the same time, against the same MCP servers and memory file.
 
 **CLI (fixed workflow):**
 
@@ -279,7 +308,7 @@ Every automated test is **offline**. A dummy API key is forced, data files are r
 | Category | Files | What is real | What is faked |
 |---|---|---|---|
 | Unit tests | `test_deduplication.py`, `test_ics.py` | pure functions | nothing needed |
-| Mocked integration tests | `test_agent.py`, `test_api.py`, `test_workflow_tools.py` | agent loop and tool dispatch, FastAPI routes, SSE stream, session cleanup, Graphite tools, memory files | OpenAI client, `call_mcp` |
+| Mocked integration tests | `test_agent.py`, `test_api.py`, `test_workflow_tools.py`, `test_workflow_app.py` | agent loop and tool dispatch, both FastAPI servers and their UIs, SSE streams, session cleanup, the full Graphite pipeline, memory files | OpenAI clients, `call_mcp` |
 | MCP server tests | `test_calendar_server.py`, `test_gmail_server.py` | MCP tool code, MIME building, event-loop responsiveness | Google client (with simulated latency) |
 | Local protocol integration | `test_mcp_transport.py` | MCP client ↔ Calendar MCP server over streamable HTTP on localhost | Google client |
 | **Real external API tests** | **none automated** | OpenAI, Gmail, Google Calendar, OAuth | n/a |
@@ -292,6 +321,7 @@ Tests named `test_regression_*` reproduce a bug that has since been fixed.
 3. Check that the "Team Sync" event exists with a Meet link and that "Weekly Check-in" was deleted.
 4. Run the same notes again: the agent should report the emails as already sent.
 5. Run `uv run python main.py notes.txt` and answer `Y` / `N` / `C` in the terminal.
+6. Start the pipeline UI (`uv run uvicorn src.api.workflow_app:app --port 8001`), open http://localhost:8001 with new notes, and review the email preview in the browser.
 
 ---
 
@@ -325,11 +355,18 @@ This is a prototype for a single user running locally, not a production service.
 - **In-memory sessions:** UI sessions live in a process-local dict, so only a single Uvicorn worker is supported.
 - **No authentication** on the web API.
 - The workflow's `MemoryTool` appends decisions and action items on every run, even for the same notes.
-- **The fixed workflow runs once per process.** `src/workflow/pipeline.py` builds the Graphite topics,
-  nodes and workflow as module-level singletons. Invoking that same `workflow` a second time in the same
-  Python process did not complete in testing (it hung). The cause was not investigated. `main.py` is
-  unaffected because each CLI run is a new process, but the workflow cannot yet be reused inside a
-  long-running process such as the web server. A likely direction is to build a fresh workflow per run.
+- **The fixed workflow is bound to one event loop.** `src/workflow/pipeline.py` builds the Graphite
+  topics, nodes and workflow as module-level objects. They can be invoked many times *on the same asyncio
+  event loop* (verified: repeated runs on one server, including duplicate skipping), but invoking them
+  from a second event loop in the same process (for example a second `asyncio.run(...)`) hangs. The cause
+  inside Graphite was not investigated. The CLI (one loop per process) and Uvicorn (one loop per worker)
+  are not affected. Tests that run the pipeline therefore share a single loop. A likely fix is to build a
+  fresh workflow per run.
+- **Pipeline UI progress is coarse.** `workflow.invoke()` only yields the final output, so the pipeline
+  panel does not show real per-node progress. As in the original server, that output is reported under
+  the first node ("ExtractorNode", "Summary ready · N lines"), and all nodes switch to done when the
+  summary arrives.
+- **Concurrent pipeline runs** (two tabs on the pipeline UI) share `temp_pipeline_data.json` and can interfere with each other.
 
 - **Duplicate detection is heuristic.** Character similarity handles reworded titles ("Binome team mtg" scores 0.88) but not reordered ones ("Team meeting (Binome)" scores 0.60, so the email would be sent again after human review). Two different meetings on the same day with near-identical titles would be treated as one. The CLI workflow uses a stricter exact match on name, title and date.
 - **120 s per agent event**, including the time the user takes to review an email. After that the run is cancelled and must be restarted.
