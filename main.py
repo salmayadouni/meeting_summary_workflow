@@ -13,7 +13,7 @@ import sys
 
 from loguru import logger
 
-from src.workflow.pipeline import publish_meeting_notes, workflow
+from src.workflow.pipeline import invoke_pipeline
 
 # Keep the terminal readable: silence Graphite's internal logging.
 logging.getLogger("grafi").setLevel(logging.WARNING)
@@ -53,10 +53,8 @@ async def read_from_input() -> str:
 
 
 async def run_workflow(meeting_notes: str) -> None:
-    """Publish the notes to the pipeline's input topic and print the final summary."""
-    input_event = await publish_meeting_notes(meeting_notes)
-
-    async for result in workflow.invoke(input_event, is_sequential=False):
+    """Run the pipeline on the notes and print the final summary."""
+    async for result in invoke_pipeline(meeting_notes):
         for output_message in result.data:
             print("\n" + "=" * 60)
             print("   FINAL SUMMARY")

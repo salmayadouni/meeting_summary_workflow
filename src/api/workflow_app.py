@@ -24,7 +24,7 @@ from loguru import logger
 from src.api.common import RunRequest, router, sse
 from src.config import WORKFLOW_UI_DIR
 from src.session import UISession, close_session, sessions
-from src.workflow.pipeline import publish_meeting_notes, workflow
+from src.workflow.pipeline import invoke_pipeline
 
 logging.getLogger("grafi").setLevel(logging.WARNING)
 logger.disable("grafi")
@@ -165,10 +165,8 @@ async def _run_pipeline(session: UISession, notes: str) -> None:
     """Invoke the workflow and translate its outputs into UI events on the session queue."""
     queue = session.sse_queue
     try:
-        input_event = await publish_meeting_notes(notes, conversation_id=session.session_id)
-
         node_idx = 0
-        async for result in workflow.invoke(input_event, is_sequential=False):
+        async for result in invoke_pipeline(notes, conversation_id=session.session_id):
             messages = list(result.data)
 
             # Mark the corresponding node as running → done

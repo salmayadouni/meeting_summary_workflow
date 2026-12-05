@@ -84,7 +84,7 @@ Both show the same Send / Revise / Cancel email preview and share `/health` and 
 
 ### 1. Fixed workflow (CLI or pipeline web UI): `main.py` / `src/api/workflow_app.py` → `src/workflow/`
 
-A Graphite (`grafi`) `EventDrivenWorkflow`. Six nodes run in a fixed order; each one subscribes to a topic and publishes to the next.
+A Graphite (`grafi`) `EventDrivenWorkflow`, built fresh for each run. Six nodes run in a fixed order; each one subscribes to a topic and publishes to the next.
 
 ```mermaid
 flowchart TD
@@ -96,6 +96,14 @@ flowchart TD
     ES -- email_topic --> F["FormatterNode<br/>GPT-4o → chat-ready summary"]
     F --> OUT([summary: terminal or web UI])
 ```
+
+**One workflow per run.** `build_workflow()` creates new topics, nodes and tools for every run
+(`invoke_pipeline(notes)`), about a millisecond of work. The pipeline used to be a set of module-level
+objects, which caused two bugs. Graphite's topic queues create an `asyncio.Condition` once, and it binds to
+the first event loop that waits on it, so a run from a second event loop in the same process hung forever.
+And `invoke()` resets every topic of the workflow it runs, so when two runs overlapped on one server
+(two browser tabs), the second run wiped the first run's in-flight events and the first one ended
+without a summary. Both are covered by regression tests.
 
 **All run data travels in the messages.** `CalendarNode` publishes `{extracted_data, calendar_result, next_meeting_link}`; `EmailComposerNode` publishes its emails *plus* that same context; `EmailSenderNode` reads the meeting title and date from its own input. Two runs therefore never share intermediate data. (They used to go through a global `temp_pipeline_data.json`, which the last `CalendarNode` to run overwrote, so a concurrent run could record or summarise the wrong meeting. That file is no longer read or written; an old copy at the project root can be deleted.)
 
@@ -423,13 +431,6 @@ This is a prototype for a single user running locally, not a production service.
 - **In-memory sessions:** UI sessions live in a process-local dict, so only a single Uvicorn worker is supported.
 - **No authentication** on the web API or the MCP servers. Both MCP servers are bound to `127.0.0.1` (see [Network exposure](#how-the-mcp-servers-talk-to-google)), which keeps them off the network but does not authenticate local processes.
 - The workflow's `MemoryTool` appends decisions and action items on every run, even for the same notes.
-- **The fixed workflow is bound to one event loop.** `src/workflow/pipeline.py` builds the Graphite
-  topics, nodes and workflow as module-level objects. They can be invoked many times *on the same asyncio
-  event loop* (verified: repeated runs on one server, including duplicate skipping), but invoking them
-  from a second event loop in the same process (for example a second `asyncio.run(...)`) hangs. The cause
-  inside Graphite was not investigated. The CLI (one loop per process) and Uvicorn (one loop per worker)
-  are not affected. Tests that run the pipeline therefore share a single loop. A likely fix is to build a
-  fresh workflow per run.
 - **Pipeline UI progress is coarse.** `workflow.invoke()` only yields the final output, so the pipeline
   panel does not show real per-node progress. As in the original server, that output is reported under
   the first node ("ExtractorNode", "Summary ready · N lines"), and all nodes switch to done when the

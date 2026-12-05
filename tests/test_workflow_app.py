@@ -1,18 +1,19 @@
 """
 Web server of the fixed workflow (src/api/workflow_app.py) and the two web UIs.
 
-The real Graphite pipeline runs with OpenAI and MCP faked. The pipeline's
-module-level objects can only be used from one asyncio event loop per process,
-so every scenario that invokes the workflow runs inside a single test method.
+The real Graphite pipeline runs with OpenAI and MCP faked. A new workflow is
+built for every run, so runs may use different event loops (each test method
+has its own) and may overlap.
 """
 
 import asyncio
 import json
+import tempfile
 import unittest
 from datetime import datetime
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from fastapi.testclient import TestClient
 from openai.types.chat import ChatCompletion
@@ -169,6 +170,68 @@ class WorkflowServerRunTests(OfflineTestCase):
             self.assertTrue(future.cancelled())
             self.assertNotIn(session.session_id, sessions)
             self.assertEqual(self.emails_sent(), 1)
+
+    async def test_regression_concurrent_runs_do_not_reset_each_other(self):
+        """Regression: both runs shared the module-level topics and tracker, and each invoke()
+        reset all topics, wiping the other run's in-flight events."""
+        self.write_memory({})
+        first, second = self.new_session(), self.new_session()
+
+        async def consume(session, answer_after: asyncio.Event | None = None):
+            events = []
+            async for chunk in workflow_app_module._event_stream(session, NOTES):
+                event = json.loads(chunk[len("data: "):])
+                events.append(event)
+                if event.get("type") == "confirm_email":
+                    if answer_after:
+                        await answer_after.wait()
+                    await asyncio.sleep(0)
+                    await confirm(session.session_id, ConfirmRequest(answer="C"))
+            return events
+
+        second_started = asyncio.Event()
+
+        async def start_second():
+            async for chunk in workflow_app_module._event_stream(second, NOTES):
+                second_started.set()
+                event = json.loads(chunk[len("data: "):])
+                if event.get("type") == "confirm_email":
+                    await asyncio.sleep(0)
+                    await confirm(second.session_id, ConfirmRequest(answer="C"))
+                if event.get("type") == "result" and event["content"] == "FINAL SUMMARY":
+                    return event
+
+        # The first run waits for its email review while the second one starts and finishes.
+        first_events, second_result = await asyncio.wait_for(
+            asyncio.gather(consume(first, answer_after=second_started), start_second()), timeout=10)
+
+        self.assertEqual(first_events[-1], {"type": "result", "content": "FINAL SUMMARY"})
+        self.assertEqual(second_result["content"], "FINAL SUMMARY")
+        self.assertEqual(self.emails_sent(), 0)
+
+
+class WorkflowLifecycleTests(unittest.TestCase):
+    """Runs in separate event loops of one process (e.g. the CLI called twice from a script)."""
+
+    def test_regression_workflow_runs_in_two_event_loops_of_one_process(self):
+        """Regression: the module-level workflow hung forever when invoked from a second
+        event loop (its topics' asyncio.Condition was bound to the first loop)."""
+        from src.workflow.pipeline import build_workflow, invoke_pipeline
+
+        async def one_run() -> list[str]:
+            return [m.content async for result in invoke_pipeline(NOTES) for m in result.data]
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch("grafi.tools.llms.impl.openai_tool.AsyncClient", FakeGraphiOpenAI), \
+                patch("src.integrations.mcp_client.call_mcp", AsyncMock(return_value={})), \
+                patch("src.config.MEMORY_FILE", f"{tmp}/memory.json"), \
+                patch("src.config.CONTACTS_FILE", f"{tmp}/contacts.json"):
+            for loop_number in (1, 2):
+                with self.subTest(event_loop=loop_number):
+                    outputs = asyncio.run(asyncio.wait_for(one_run(), timeout=10))
+                    self.assertEqual(outputs, ["FINAL SUMMARY"])
+
+        self.assertIsNot(build_workflow(), build_workflow())
 
 
 if __name__ == "__main__":

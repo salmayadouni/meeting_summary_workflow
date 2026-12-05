@@ -6,12 +6,17 @@ Fixed architecture: an event-driven Graphite pipeline with a fixed order of step
 
 Each node subscribes to one topic and publishes its result to the next one.
 
-Note: the topics and workflow below are module-level objects. They can be
-invoked many times, but only from one asyncio event loop (see README).
+A new workflow (topics, nodes, tools) is built for every run by
+`build_workflow()`. Graphite's topics hold asyncio primitives that bind to the
+first event loop that uses them, and `invoke()` resets every topic of the
+workflow it runs: shared module-level objects therefore hung when used from a
+second event loop, and two concurrent runs on one server reset each other's
+topics. Building the graph takes about a millisecond; nothing is shared.
 """
-
 import uuid
+from typing import AsyncIterator
 
+from grafi.common.events.topic_events.consume_from_topic_event import ConsumeFromTopicEvent
 from grafi.common.events.topic_events.publish_to_topic_event import PublishToTopicEvent
 from grafi.common.models.invoke_context import InvokeContext
 from grafi.common.models.message import Message
@@ -29,7 +34,8 @@ from src.config import OPENAI_API_KEY
 from src.workflow.prompts import EXTRACTOR_PROMPT, FORMATTER_PROMPT
 from src.workflow.tools import EmailComposerTool, EmailSenderTool, GoogleCalendarTool, MemoryTool
 
-LLM_MODEL = "gpt-4o"
+LLM_MODEL   = "gpt-4o"
+INPUT_TOPIC = "input_topic"
 
 
 def _llm(name: str, system_prompt: str) -> OpenAITool:
@@ -47,42 +53,38 @@ def _node(name: str, subscribe_to: TopicBase, tool: Tool, publish_to: TopicBase)
     return Node.builder().name(name).subscribe(subscribe_to).tool(tool).publish_to(publish_to).build()
 
 
-# ── Topics (message buses between nodes) ─────────────────────
-input_topic     = InputTopic(name="input_topic")
-extracted_topic = Topic(name="extracted_topic")
-memory_topic    = Topic(name="memory_topic")
-calendar_topic  = Topic(name="calendar_topic")
-composed_topic  = Topic(name="composed_topic")
-email_topic     = Topic(name="email_topic")
-output_topic    = OutputTopic(name="output_topic")
+def build_workflow() -> EventDrivenWorkflow:
+    """A fresh, independent pipeline for one run."""
+    # ── Topics (message buses between nodes) ─────────────────────
+    input_topic     = InputTopic(name=INPUT_TOPIC)
+    extracted_topic = Topic(name="extracted_topic")
+    memory_topic    = Topic(name="memory_topic")
+    calendar_topic  = Topic(name="calendar_topic")
+    composed_topic  = Topic(name="composed_topic")
+    email_topic     = Topic(name="email_topic")
+    output_topic    = OutputTopic(name="output_topic")
 
-# ── Nodes ────────────────────────────────────────────────────
-extractor_node      = _node("ExtractorNode", input_topic, _llm("ExtractorLLM", EXTRACTOR_PROMPT), extracted_topic)
-memory_node         = _node("MemoryNode", extracted_topic, MemoryTool(name="MemoryTool"), memory_topic)
-calendar_node       = _node("CalendarNode", memory_topic, GoogleCalendarTool(name="GoogleCalendarTool"), calendar_topic)
-email_composer_node = _node("EmailComposerNode", calendar_topic, EmailComposerTool(name="EmailComposerTool"), composed_topic)
-email_sender_node   = _node("EmailSenderNode", composed_topic, EmailSenderTool(name="EmailSenderTool"), email_topic)
-formatter_node      = _node("FormatterNode", email_topic, _llm("FormatterLLM", FORMATTER_PROMPT), output_topic)
+    # ── Nodes ────────────────────────────────────────────────────
+    nodes = [
+        _node("ExtractorNode", input_topic, _llm("ExtractorLLM", EXTRACTOR_PROMPT), extracted_topic),
+        _node("MemoryNode", extracted_topic, MemoryTool(name="MemoryTool"), memory_topic),
+        _node("CalendarNode", memory_topic, GoogleCalendarTool(name="GoogleCalendarTool"), calendar_topic),
+        _node("EmailComposerNode", calendar_topic, EmailComposerTool(name="EmailComposerTool"), composed_topic),
+        _node("EmailSenderNode", composed_topic, EmailSenderTool(name="EmailSenderTool"), email_topic),
+        _node("FormatterNode", email_topic, _llm("FormatterLLM", FORMATTER_PROMPT), output_topic),
+    ]
 
-workflow = (
-    EventDrivenWorkflow.builder()
-    .name("MeetingNotesWorkflow")
-    .node(extractor_node)
-    .node(memory_node)
-    .node(calendar_node)
-    .node(email_composer_node)
-    .node(email_sender_node)
-    .node(formatter_node)
-    .build()
-)
+    builder = EventDrivenWorkflow.builder().name("MeetingNotesWorkflow")
+    for node in nodes:
+        builder = builder.node(node)
+    return builder.build()
 
 
-async def publish_meeting_notes(meeting_notes: str, conversation_id: str | None = None) -> PublishToTopicEvent:
+def meeting_notes_event(meeting_notes: str, conversation_id: str | None = None) -> PublishToTopicEvent:
     """
-    Publish the notes to the input topic and return the event to pass to `workflow.invoke`.
-
-    The notes are preceded by today's reference dates (computed now, for this
-    run) so the extractor can resolve "Friday" or "May 6" without guessing the year.
+    The input event of one run: the notes, preceded by today's reference dates
+    (computed now, for this run) so the extractor can resolve "Friday" or
+    "May 6" without guessing the year.
 
     `conversation_id` identifies the run; the web server sets it to the UI
     session id so EmailSenderTool can show its previews in that browser tab.
@@ -93,13 +95,20 @@ async def publish_meeting_notes(meeting_notes: str, conversation_id: str | None 
         invoke_id=uuid.uuid4().hex,
         assistant_request_id=uuid.uuid4().hex,
     )
-    input_event = PublishToTopicEvent(
+    return PublishToTopicEvent(
         event_id=uuid.uuid4().hex,
         invoke_context=invoke_context,
         publisher_name="user",
         publisher_type="external",
-        topic_name=input_topic.name,
+        topic_name=INPUT_TOPIC,
         data=[Message(role="user", content=f"{date_context()}\n\nMeeting notes:\n{meeting_notes}")],
         consumed_events=[],
     )
-    return await input_topic.publish_data(input_event)
+
+
+async def invoke_pipeline(meeting_notes: str, conversation_id: str | None = None) -> AsyncIterator[ConsumeFromTopicEvent]:
+    """Run the pipeline on a freshly built workflow and yield its outputs."""
+    workflow = build_workflow()
+    # invoke() publishes the event to the input topic itself.
+    async for result in workflow.invoke(meeting_notes_event(meeting_notes, conversation_id), is_sequential=False):
+        yield result
