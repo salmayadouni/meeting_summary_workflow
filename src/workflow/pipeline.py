@@ -1,5 +1,16 @@
+"""
+Fixed architecture: an event-driven Graphite pipeline with a fixed order of steps.
+
+    input_topic → Extractor (LLM) → Memory → Calendar → EmailComposer
+                → EmailSender (human review) → Formatter (LLM) → output_topic
+
+Each node subscribes to one topic and publishes its result to the next one.
+"""
+
 from grafi.nodes.node import Node
 from grafi.tools.llms.impl.openai_tool import OpenAITool
+from grafi.tools.tool import Tool
+from grafi.topics.topic_base import TopicBase
 from grafi.topics.topic_impl.input_topic import InputTopic
 from grafi.topics.topic_impl.output_topic import OutputTopic
 from grafi.topics.topic_impl.topic import Topic
@@ -9,9 +20,25 @@ from src.config import OPENAI_API_KEY
 from src.workflow.prompts import EXTRACTOR_PROMPT, FORMATTER_PROMPT
 from src.workflow.tools import EmailComposerTool, EmailSenderTool, GoogleCalendarTool, MemoryTool
 
+LLM_MODEL = "gpt-4o"
 
 
+def _llm(name: str, system_prompt: str) -> OpenAITool:
+    return (
+        OpenAITool.builder()
+        .name(name)
+        .api_key(OPENAI_API_KEY)
+        .model(LLM_MODEL)
+        .system_message(system_prompt)
+        .build()
+    )
 
+
+def _node(name: str, subscribe_to: TopicBase, tool: Tool, publish_to: TopicBase) -> Node:
+    return Node.builder().name(name).subscribe(subscribe_to).tool(tool).publish_to(publish_to).build()
+
+
+# ── Topics (message buses between nodes) ─────────────────────
 input_topic     = InputTopic(name="input_topic")
 extracted_topic = Topic(name="extracted_topic")
 memory_topic    = Topic(name="memory_topic")
@@ -20,77 +47,13 @@ composed_topic  = Topic(name="composed_topic")
 email_topic     = Topic(name="email_topic")
 output_topic    = OutputTopic(name="output_topic")
 
-
-
-extractor_node = (
-    Node.builder()
-    .name("ExtractorNode")
-    .subscribe(input_topic)
-    .tool(
-        OpenAITool.builder()
-        .name("ExtractorLLM")
-        .api_key(OPENAI_API_KEY)
-        .model("gpt-4o")
-        .system_message(EXTRACTOR_PROMPT)
-        .build()
-    )
-    .publish_to(extracted_topic)
-    .build()
-)
-
-memory_node = (
-    Node.builder()
-    .name("MemoryNode")
-    .subscribe(extracted_topic)
-    .tool(MemoryTool(name="MemoryTool"))
-    .publish_to(memory_topic)
-    .build()
-)
-
-calendar_node = (
-    Node.builder()
-    .name("CalendarNode")
-    .subscribe(memory_topic)
-    .tool(GoogleCalendarTool(name="GoogleCalendarTool"))
-    .publish_to(calendar_topic)
-    .build()
-)
-
-email_composer_node = (
-    Node.builder()
-    .name("EmailComposerNode")
-    .subscribe(calendar_topic)
-    .tool(EmailComposerTool(name="EmailComposerTool"))
-    .publish_to(composed_topic)
-    .build()
-)
-
-email_sender_node = (
-    Node.builder()
-    .name("EmailSenderNode")
-    .subscribe(composed_topic)
-    .tool(EmailSenderTool(name="EmailSenderTool"))
-    .publish_to(email_topic)
-    .build()
-)
-
-formatter_node = (
-    Node.builder()
-    .name("FormatterNode")
-    .subscribe(email_topic)
-    .tool(
-        OpenAITool.builder()
-        .name("FormatterLLM")
-        .api_key(OPENAI_API_KEY)
-        .model("gpt-4o")
-        .system_message(FORMATTER_PROMPT)
-        .build()
-    )
-    .publish_to(output_topic)
-    .build()
-)
-
-
+# ── Nodes ────────────────────────────────────────────────────
+extractor_node      = _node("ExtractorNode", input_topic, _llm("ExtractorLLM", EXTRACTOR_PROMPT), extracted_topic)
+memory_node         = _node("MemoryNode", extracted_topic, MemoryTool(name="MemoryTool"), memory_topic)
+calendar_node       = _node("CalendarNode", memory_topic, GoogleCalendarTool(name="GoogleCalendarTool"), calendar_topic)
+email_composer_node = _node("EmailComposerNode", calendar_topic, EmailComposerTool(name="EmailComposerTool"), composed_topic)
+email_sender_node   = _node("EmailSenderNode", composed_topic, EmailSenderTool(name="EmailSenderTool"), email_topic)
+formatter_node      = _node("FormatterNode", email_topic, _llm("FormatterLLM", FORMATTER_PROMPT), output_topic)
 
 workflow = (
     EventDrivenWorkflow.builder()

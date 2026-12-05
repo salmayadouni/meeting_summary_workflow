@@ -18,17 +18,14 @@ from unittest.mock import AsyncMock, patch
 
 logging.disable(logging.CRITICAL)  # expected-error tests would otherwise print tracebacks
 
-# Module attributes holding data-file paths, and the MCP entry points to stub.
+# Every module reads data-file paths from src.config at call time and reaches
+# MCP servers through src.integrations.mcp_client, so one patch each is enough.
 PATH_TARGETS = {
-    "memory":   ["src.config.MEMORY_FILE", "src.workflow.tools.memory_tool.MEMORY_FILE"],
-    "contacts": ["src.config.CONTACTS_FILE", "src.workflow.tools.email_sender_tool.CONTACTS_FILE"],
-    "temp":     ["src.workflow.tools.calendar_tool.TEMP_FILE", "src.workflow.tools.email_sender_tool.TEMP_FILE"],
+    "memory":   "src.config.MEMORY_FILE",
+    "contacts": "src.config.CONTACTS_FILE",
+    "temp":     "src.config.TEMP_FILE",
 }
-MCP_TARGETS = [
-    "src.integrations.mcp_client.call_mcp",
-    "src.workflow.tools.calendar_tool.call_mcp",
-    "src.workflow.tools.email_sender_tool.call_mcp",
-]
+MCP_TARGET = "src.integrations.mcp_client.call_mcp"
 
 
 class OfflineTestCase(unittest.IsolatedAsyncioTestCase):
@@ -47,13 +44,11 @@ class OfflineTestCase(unittest.IsolatedAsyncioTestCase):
         self.contacts_path.write_text(json.dumps(self.contacts), encoding="utf-8")
 
         paths = {"memory": self.memory_path, "contacts": self.contacts_path, "temp": self.temp_path}
-        for key, targets in PATH_TARGETS.items():
-            for target in targets:
-                self._start(patch(target, str(paths[key])))
+        for key, target in PATH_TARGETS.items():
+            self._start(patch(target, str(paths[key])))
 
         self.mcp = AsyncMock(return_value={})
-        for target in MCP_TARGETS:
-            self._start(patch(target, self.mcp))
+        self._start(patch(MCP_TARGET, self.mcp))
 
     def _start(self, patcher) -> None:
         patcher.start()

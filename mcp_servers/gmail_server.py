@@ -2,24 +2,25 @@
 mcp_servers/gmail_server.py
 Gmail MCP Server — exposes send_email tool via MCP protocol.
 
-Run with:
+Run from the project root with:
     uv run python mcp_servers/gmail_server.py
 """
 
 import base64
 import os
 import sys
-from email import encoders
-from email.mime.base import MIMEBase
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 
 from mcp.server.fastmcp import FastMCP
 
+# Allow `python mcp_servers/gmail_server.py` to import the `src` package.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from src.integrations.google_auth import get_google_credentials  # noqa: E402
 from googleapiclient.discovery import build  # noqa: E402
+
+from src.config import GMAIL_MCP_PORT  # noqa: E402
+from src.integrations.google_auth import get_google_credentials  # noqa: E402
 
 mcp = FastMCP("Gmail MCP Server")
 
@@ -74,8 +75,8 @@ async def send_email(
 
 
 if __name__ == "__main__":
-    print("Starting Gmail MCP Server on http://0.0.0.0:8083/mcp")
+    print(f"Starting Gmail MCP Server on http://0.0.0.0:{GMAIL_MCP_PORT}/mcp")
     mcp.settings.host = "0.0.0.0"
-    mcp.settings.port = 8083
+    mcp.settings.port = GMAIL_MCP_PORT
     mcp.settings.streamable_http_path = "/mcp"
     mcp.run(transport="streamable-http")

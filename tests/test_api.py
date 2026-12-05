@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 from src.api.app import app
 from src.session import UISession, sessions
 
-AGENT_CLASS_TARGET = "src.agent.meeting_agent.MeetingAgent"
+AGENT_CLASS_TARGET = "src.api.app.MeetingAgent"
 
 
 def parse_sse(body: str) -> list[dict]:

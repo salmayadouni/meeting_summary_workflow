@@ -1,33 +1,41 @@
 """
-app.py — FastAPI server using the MeetingAgent instead of the fixed pipeline.
+FastAPI server for the dynamic agent architecture.
+
+Serves the web UI, runs a `MeetingAgent` per request and streams its progress
+to the browser as Server-Sent Events. Email confirmations come back through
+POST /confirm/{session_id}.
+
+Run with:  uv run uvicorn src.api.app:app --reload
 """
 
 import asyncio
 import json
 import uuid
-from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from src.agent.meeting_agent import MeetingAgent
+from src.config import FRONTEND_DIR
 from src.session import UISession, sessions
 
+# Maximum wait between two agent events (including the user's email review).
+EVENT_TIMEOUT_SECONDS = 120
+
 app = FastAPI(title="Meeting Workflow Agent", version="2.0.0")
-
-static_dir = Path(__file__).resolve().parents[2] / "frontend"
-static_dir.mkdir(exist_ok=True)
-app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
+app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
 
 
-# ── Models ──────────────────────────────────────────────────────────
+# ── Request models ──────────────────────────────────────────────────
 
 class RunRequest(BaseModel):
     meeting_notes: str
 
+
 class ConfirmRequest(BaseModel):
-    answer:   str
+    answer:   str  # "Y" send, "N" revise, "C" cancel
     feedback: str = ""
 
 
@@ -35,7 +43,7 @@ class ConfirmRequest(BaseModel):
 
 @app.get("/", response_class=HTMLResponse)
 async def serve_ui():
-    return HTMLResponse((static_dir / "index.html").read_text(encoding="utf-8"))
+    return HTMLResponse((FRONTEND_DIR / "index.html").read_text(encoding="utf-8"))
 
 
 @app.get("/health")
@@ -45,6 +53,7 @@ async def health():
 
 @app.post("/confirm/{session_id}")
 async def confirm(session_id: str, body: ConfirmRequest):
+    """Deliver the user's answer to the email the agent is waiting on."""
     session = sessions.get(session_id)
     if session is None:
         raise HTTPException(status_code=404, detail="Session not found.")
@@ -56,7 +65,7 @@ async def confirm(session_id: str, body: ConfirmRequest):
 
 
 @app.post("/run")
-async def run_workflow(request: RunRequest):
+async def run_agent(request: RunRequest):
     """
     Run the meeting agent and stream all events as SSE.
 
@@ -78,35 +87,36 @@ async def run_workflow(request: RunRequest):
     session    = UISession(session_id=session_id)
     sessions[session_id] = session
 
-    async def event_stream():
-        try:
-            yield f"data: {json.dumps({'type': 'session', 'session_id': session_id})}\n\n"
-
-            from src.agent.meeting_agent import MeetingAgent
-            agent = MeetingAgent(session_id=session_id)
-
-            # Run the agent as a background task so we can drain the queue
-            task = asyncio.create_task(agent.run(notes))
-
-            # Drain the SSE queue until the agent signals "done"
-            while True:
-                event = await asyncio.wait_for(session.sse_queue.get(), timeout=120)
-                yield f"data: {json.dumps(event)}\n\n"
-                if event.get("type") in ("done", "error"):
-                    break
-
-            # Ensure the task is finished
-            await task
-
-        except asyncio.TimeoutError:
-            yield f"data: {json.dumps({'type': 'error', 'content': 'Agent timed out.'})}\n\n"
-        except Exception as exc:
-            yield f"data: {json.dumps({'type': 'error', 'content': str(exc)})}\n\n"
-        finally:
-            sessions.pop(session_id, None)
-
     return StreamingResponse(
-        event_stream(),
+        _event_stream(session, notes),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+def _sse(event: dict) -> str:
+    return f"data: {json.dumps(event)}\n\n"
+
+
+async def _event_stream(session: UISession, notes: str):
+    """Run the agent in the background and forward its queued events until done or error."""
+    try:
+        yield _sse({"type": "session", "session_id": session.session_id})
+
+        agent = MeetingAgent(session_id=session.session_id)
+        task = asyncio.create_task(agent.run(notes))
+
+        while True:
+            event = await asyncio.wait_for(session.sse_queue.get(), timeout=EVENT_TIMEOUT_SECONDS)
+            yield _sse(event)
+            if event.get("type") in ("done", "error"):
+                break
+
+        await task
+
+    except asyncio.TimeoutError:
+        yield _sse({"type": "error", "content": "Agent timed out."})
+    except Exception as exc:
+        yield _sse({"type": "error", "content": str(exc)})
+    finally:
+        sessions.pop(session.session_id, None)

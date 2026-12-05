@@ -1,6 +1,10 @@
+"""
+Workflow node: persists decisions and action items, and drops calendar
+events that were already created in a previous run (same title and date).
+"""
+
 import json
 import logging
-import os
 from datetime import datetime
 from typing import AsyncGenerator
 
@@ -10,7 +14,8 @@ from grafi.common.models.invoke_context import InvokeContext
 from grafi.common.models.message import Message, Messages
 from grafi.tools.tool import Tool
 
-from src.config import MEMORY_FILE
+from src.services.deduplication import normalise
+from src.services.memory import load_memory, save_memory
 
 
 logger = logging.getLogger(__name__)
@@ -19,40 +24,11 @@ logger = logging.getLogger(__name__)
 class MemoryTool(Tool):
     oi_span_type: OpenInferenceSpanKindValues = OpenInferenceSpanKindValues.TOOL
 
-    def default_memory(self) -> dict:
-        return {
-            "decisions": [],
-            "action_items": [],
-            "created_calendar_events": [],
-            "sent_emails": [],
-        }
-
-    def load_memory(self) -> dict:
-        if not os.path.exists(MEMORY_FILE):
-            return self.default_memory()
-
-        with open(MEMORY_FILE, "r", encoding="utf-8") as file:
-            memory = json.load(file)
-
-        memory.setdefault("decisions", [])
-        memory.setdefault("action_items", [])
-        memory.setdefault("created_calendar_events", [])
-        memory.setdefault("sent_emails", [])  
-
-        return memory
-
-    def save_memory(self, memory: dict) -> None:
-        with open(MEMORY_FILE, "w", encoding="utf-8") as file:
-            json.dump(memory, file, ensure_ascii=False, indent=2)
-
-    def normalise(self, value: str | None) -> str:
-        return (value or "").strip().lower()
-
     def event_exists(self, memory: dict, title: str | None, date: str | None) -> bool:
-        expected_title = self.normalise(title)
+        expected_title = normalise(title)
 
         return any(
-            self.normalise(event.get("title")) == expected_title
+            normalise(event.get("title")) == expected_title
             and event.get("date") == date
             for event in memory.get("created_calendar_events", [])
         )
@@ -102,6 +78,7 @@ class MemoryTool(Tool):
             })
 
         return new_events, skipped_events
+
     def email_already_sent(
         self,
         memory: dict,
@@ -118,11 +95,11 @@ class MemoryTool(Tool):
         while still preventing duplicates if the same meeting is processed
         more than once.
         """
-        expected_name  = self.normalise(name)
-        expected_title = self.normalise(meeting_title)
+        expected_name  = normalise(name)
+        expected_title = normalise(meeting_title)
         return any(
-            self.normalise(e.get("name")) == expected_name
-            and self.normalise(e.get("meeting_title", "")) == expected_title
+            normalise(e.get("name")) == expected_name
+            and normalise(e.get("meeting_title", "")) == expected_title
             and e.get("meeting_date") == meeting_date
             for e in memory.get("sent_emails", [])
         )
@@ -152,7 +129,7 @@ class MemoryTool(Tool):
             yield [Message(role="assistant", content=input_data[0].content)]
             return
 
-        memory = self.load_memory()
+        memory = load_memory()
         meeting_date = data.get("meeting_date") or str(datetime.utcnow().date())
 
         self.store_decisions(
@@ -175,6 +152,6 @@ class MemoryTool(Tool):
         data["calendar_events"] = filtered_events
         data["skipped_events"] = skipped_events
 
-        self.save_memory(memory)
+        save_memory(memory)
 
         yield [Message(role="assistant", content=json.dumps(data))]

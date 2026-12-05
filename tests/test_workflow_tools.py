@@ -16,6 +16,7 @@ from src.workflow.tools.calendar_tool import GoogleCalendarTool
 from src.workflow.tools.email_composer_tool import EmailComposerTool
 from src.workflow.tools.email_sender_tool import EmailSenderTool
 from src.workflow.tools.memory_tool import MemoryTool
+from src.services.memory import empty_memory
 from src.session import UISession, sessions
 
 from tests.helpers import OfflineTestCase
@@ -73,7 +74,7 @@ class MemoryToolTests(OfflineTestCase):
 
     def test_email_already_sent_matches_name_title_and_date(self):
         tool = MemoryTool(name="MemoryTool")
-        memory = tool.default_memory()
+        memory = empty_memory()
         tool.record_sent_email(memory, "Alice", "Sprint Review", "2026-05-04")
         self.assertTrue(tool.email_already_sent(memory, " alice", "SPRINT REVIEW", "2026-05-04"))
         self.assertFalse(tool.email_already_sent(memory, "Alice", "Design Review", "2026-05-04"))
@@ -157,7 +158,9 @@ class EmailSenderToolTests(OfflineTestCase):
         result = await self.review("Y")
         self.assertEqual(result["status"], "sent")
         self.mcp.assert_awaited_once_with(
-            GMAIL_URL, "send_email", {"to_address": "alice@example.com", "subject": "Subj", "body": "Body"}
+            GMAIL_URL, "send_email",
+            # ics_content="" is the Gmail server's default: same request as before the refactor
+            {"to_address": "alice@example.com", "subject": "Subj", "body": "Body", "ics_content": ""},
         )
 
     async def test_cancel_skips_recipient(self):
@@ -171,7 +174,7 @@ class EmailSenderToolTests(OfflineTestCase):
         does not accept `current_data`, so the CLI workflow crashes before the first email."""
         tool, memory_tool = EmailSenderTool(name="s"), MemoryTool(name="m")
         await tool.process_email(self.contacts, "Subj", {"recipient_name": "Alice", "body": "Hi"},
-                                 memory_tool, memory_tool.default_memory(), "2026-05-04", "Sprint Review",
+                                 memory_tool, empty_memory(), "2026-05-04", "Sprint Review",
                                  extracted_data={})
 
 

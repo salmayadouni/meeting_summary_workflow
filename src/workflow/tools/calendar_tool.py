@@ -1,12 +1,10 @@
 """
-tools/calendar_tool.py
-Graphite tool that creates and deletes Google Calendar events
-by calling the Calendar MCP server instead of the Google API directly.
+Workflow node: creates the extracted calendar events (plus the next meeting)
+and deletes cancelled ones, through the Calendar MCP server.
 """
 
 import json
 import logging
-from datetime import datetime
 from typing import AsyncGenerator
 
 from grafi.common.models.invoke_context import InvokeContext
@@ -14,24 +12,19 @@ from grafi.common.models.message import Message, Messages
 from grafi.tools.tool import Tool
 from openinference.semconv.trace import OpenInferenceSpanKindValues
 
-from src.config import TEMP_FILE
-from src.integrations.mcp_client import call_mcp
+from src import config
+from src.services import calendar_service
+from src.services.deduplication import normalise
 
 logger = logging.getLogger(__name__)
-
-CALENDAR_MCP_URL = "http://localhost:8082/mcp"
 
 
 class GoogleCalendarTool(Tool):
     oi_span_type: OpenInferenceSpanKindValues = OpenInferenceSpanKindValues.TOOL
 
-    default_time:           str = "09:00"
-    calendar_mcp_url:       str = CALENDAR_MCP_URL
+    default_time: str = "09:00"
 
     # ── helpers ──────────────────────────────────────────────────────
-
-    def normalise(self, value: str | None) -> str:
-        return (value or "").strip().lower()
 
     def parse_date(self, event: dict) -> str:
         date_value = event.get("date")
@@ -43,7 +36,7 @@ class GoogleCalendarTool(Tool):
         t = (event.get("time") or self.default_time).strip()
         return self.default_time if t.upper() == "TBD" else t
 
-    def include_next_meeting(self, data: dict):
+    def include_next_meeting(self, data: dict) -> None:
         """Add the next_meeting to calendar_events if not already present."""
         next_meeting = data.get("next_meeting")
         events = data.setdefault("calendar_events", [])
@@ -53,8 +46,8 @@ class GoogleCalendarTool(Tool):
         if not next_meeting.get("date") or not next_meeting.get("time"):
             return
 
-        next_title = self.normalise(next_meeting.get("title"))
-        if any(self.normalise(e.get("title")) == next_title for e in events):
+        next_title = normalise(next_meeting.get("title"))
+        if any(normalise(e.get("title")) == next_title for e in events):
             return
 
         # Invite everyone in the meeting (attendees + absent)
@@ -76,16 +69,12 @@ class GoogleCalendarTool(Tool):
     async def create_event(self, event: dict) -> dict:
         """Create a calendar event via the Calendar MCP server."""
         try:
-            return await call_mcp(
-                self.calendar_mcp_url,
-                "create_calendar_event",
-                {
-                    "title":     event.get("title") or "Untitled event",
-                    "date":      self.parse_date(event),
-                    "time":      self.parse_time(event),
-                    "location":  event.get("location") or "TBD",
-                    "attendees": json.dumps(event.get("attendees") or []),
-                },
+            return await calendar_service.create_event(
+                title=event.get("title") or "Untitled event",
+                date=self.parse_date(event),
+                time=self.parse_time(event),
+                location=event.get("location") or "TBD",
+                attendees=event.get("attendees") or [],
             )
         except Exception as exc:
             logger.exception("Calendar MCP create_event failed")
@@ -102,13 +91,7 @@ class GoogleCalendarTool(Tool):
             return [{"title": title, "status": "failed", "error": "Missing title"}]
 
         try:
-            result = await call_mcp(
-                self.calendar_mcp_url,
-                "delete_calendar_event",
-                {"title": title},
-            )
-            # MCP returns a list; wrap if needed
-            return result if isinstance(result, list) else [result]
+            return await calendar_service.delete_event(title)
         except Exception as exc:
             logger.exception("Calendar MCP delete_event failed")
             return [{"title": title, "status": "failed", "error": str(exc)}]
@@ -151,9 +134,9 @@ class GoogleCalendarTool(Tool):
         next_meeting_link = None
         next_meeting = data.get("next_meeting")
         if next_meeting:
-            next_title = self.normalise(next_meeting.get("title"))
+            next_title = normalise(next_meeting.get("title"))
             for evt in created_events:
-                if self.normalise(evt.get("title")) == next_title:
+                if normalise(evt.get("title")) == next_title:
                     next_meeting_link = evt.get("meet_link")
                     break
 
@@ -167,7 +150,7 @@ class GoogleCalendarTool(Tool):
             "next_meeting_link": next_meeting_link,
         }
 
-        with open(TEMP_FILE, "w", encoding="utf-8") as f:
+        with open(config.TEMP_FILE, "w", encoding="utf-8") as f:
             json.dump(pipeline_data, f, ensure_ascii=False, indent=2)
 
         yield [Message(role="assistant", content=json.dumps(pipeline_data))]

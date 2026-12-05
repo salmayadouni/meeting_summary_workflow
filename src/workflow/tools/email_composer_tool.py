@@ -1,6 +1,10 @@
+"""
+Workflow node: writes one personalised email body per attendee and absent
+person with OpenAI (decisions, their own tasks, next meeting and Meet link).
+"""
+
 import json
 import logging
-import os
 from typing import AsyncGenerator
 
 import openai
@@ -11,6 +15,7 @@ from grafi.common.models.message import Message, Messages
 from grafi.tools.tool import Tool
 
 from src.config import OPENAI_API_KEY
+from src.services.deduplication import normalise
 
 
 logger = logging.getLogger(__name__)
@@ -22,11 +27,8 @@ class EmailComposerTool(Tool):
     model: str = "gpt-4o"
     default_subject: str = "Meeting Summary"
 
-    def openai_client(self):
+    def openai_client(self) -> openai.OpenAI:
         return openai.OpenAI(api_key=OPENAI_API_KEY)
-
-    def normalise(self, value: str | None) -> str:
-        return (value or "").strip().lower()
 
     def parse_pipeline_data(self, input_data: Messages) -> tuple[dict, str | None]:
         """
@@ -53,11 +55,11 @@ class EmailComposerTool(Tool):
         return extracted_data, data.get("next_meeting_link")
 
     def tasks_for_person(self, name: str, action_items: list[dict]) -> list[dict]:
-        person = self.normalise(name)
+        person = normalise(name)
 
         return [
             item for item in action_items
-            if self.normalise(item.get("owner")) == person
+            if normalise(item.get("owner")) == person
         ]
 
     def format_decisions(self, decisions: list[dict]) -> str:

@@ -1,18 +1,28 @@
+"""
+CLI entry point for the fixed workflow architecture.
+
+    uv run python main.py notes.txt     # read notes from a file
+    uv run python main.py               # type/paste notes, finish with an empty line twice
+
+Emails are reviewed in the terminal (Y send / N revise / C cancel).
+"""
+
 import asyncio
+import logging
 import sys
 import uuid
-import logging
 
 from loguru import logger
 
-from grafi.common.models.message import Message
-from grafi.common.models.invoke_context import InvokeContext
 from grafi.common.events.topic_events.publish_to_topic_event import PublishToTopicEvent
-
-logging.getLogger("grafi").setLevel(logging.WARNING)
-logger.disable("grafi")
+from grafi.common.models.invoke_context import InvokeContext
+from grafi.common.models.message import Message
 
 from src.workflow.pipeline import input_topic, workflow
+
+# Keep the terminal readable: silence Graphite's internal logging.
+logging.getLogger("grafi").setLevel(logging.WARNING)
+logger.disable("grafi")
 
 
 def read_from_file(path: str) -> str:
@@ -31,12 +41,12 @@ def read_from_file(path: str) -> str:
 
 
 async def read_from_input() -> str:
-  
+    """Read notes typed in the terminal until two consecutive empty lines."""
     print("Write your meeting notes below.")
     print("  When you're done, press Enter twice to continue.\n")
 
     lines = []
-    loop  = asyncio.get_event_loop()
+    loop  = asyncio.get_running_loop()
 
     while True:
         line = await loop.run_in_executor(None, input, "")
@@ -47,9 +57,8 @@ async def read_from_input() -> str:
     return "\n".join(lines).strip()
 
 
-
-
 async def run_workflow(meeting_notes: str) -> None:
+    """Publish the notes to the pipeline's input topic and print the final summary."""
     invoke_context = InvokeContext(
         user_id=uuid.uuid4().hex,
         conversation_id=uuid.uuid4().hex,
@@ -80,8 +89,6 @@ async def run_workflow(meeting_notes: str) -> None:
             print()
 
 
-
-
 async def main() -> None:
     print("\n" + "=" * 60)
     print("   MEETING NOTES WORKFLOW ")
@@ -91,7 +98,7 @@ async def main() -> None:
         meeting_notes = read_from_file(sys.argv[1])
     else:
         meeting_notes = await read_from_input()
-   
+
     if not meeting_notes:
         print(" No meeting notes provided. Exiting.")
         return

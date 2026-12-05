@@ -2,7 +2,7 @@
 mcp_servers/calendar_server.py
 Google Calendar MCP Server — exposes create/delete event tools via MCP protocol.
 
-Run with:
+Run from the project root with:
     uv run python mcp_servers/calendar_server.py
 """
 
@@ -14,11 +14,14 @@ from datetime import datetime, timedelta
 
 from mcp.server.fastmcp import FastMCP
 
+# Allow `python mcp_servers/calendar_server.py` to import the `src` package.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from src.integrations.google_auth import get_google_credentials
-from src.config import CONTACTS_FILE
-from googleapiclient.discovery import build      
+from googleapiclient.discovery import build  # noqa: E402
+
+from src.config import CALENDAR_MCP_PORT  # noqa: E402
+from src.integrations.google_auth import get_google_credentials  # noqa: E402
+from src.services.contacts import load_contacts  # noqa: E402
 
 mcp = FastMCP("Google Calendar MCP Server")
 
@@ -31,13 +34,6 @@ DURATION_HOURS = 1
 
 def _service():
     return build("calendar", "v3", credentials=get_google_credentials())
-
-
-def _load_contacts() -> dict:
-    if not os.path.exists(CONTACTS_FILE):
-        return {}
-    with open(CONTACTS_FILE, encoding="utf-8") as f:
-        return json.load(f)
 
 
 def _resolve_emails(names: list, contacts: dict) -> list[dict]:
@@ -80,7 +76,7 @@ async def create_calendar_event(
     import time as time_module
 
     service  = _service()
-    contacts = _load_contacts()
+    contacts = load_contacts()
 
     names         = json.loads(attendees) if attendees else []
     attendee_list = _resolve_emails(names, contacts)
@@ -186,8 +182,8 @@ async def delete_calendar_event(title: str) -> list:
 # ── entrypoint ─────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    print("Starting Google Calendar MCP Server on http://0.0.0.0:8082/mcp")
+    print(f"Starting Google Calendar MCP Server on http://0.0.0.0:{CALENDAR_MCP_PORT}/mcp")
     mcp.settings.host = "0.0.0.0"
-    mcp.settings.port = 8082
+    mcp.settings.port = CALENDAR_MCP_PORT
     mcp.settings.streamable_http_path = "/mcp"
     mcp.run(transport="streamable-http")

@@ -1,4 +1,9 @@
-import asyncio
+"""
+Workflow node: human-in-the-loop review of each composed email
+(Send / Revise / Cancel), sending through the Gmail MCP server and
+recording sent emails in memory to avoid duplicates.
+"""
+
 import json
 import logging
 import os
@@ -11,8 +16,12 @@ from grafi.common.models.invoke_context import InvokeContext
 from grafi.common.models.message import Message, Messages
 from grafi.tools.tool import Tool
 
-from src.config import CONTACTS_FILE, OPENAI_API_KEY, TEMP_FILE
-from src.integrations.mcp_client import call_mcp
+from src import config
+from src.config import OPENAI_API_KEY
+from src.services import email_service
+from src.services.contacts import load_contacts
+from src.services.memory import load_memory, save_memory
+from src.session import ask_email_confirmation
 from src.workflow.tools.memory_tool import MemoryTool
 
 
@@ -25,24 +34,15 @@ class EmailSenderTool(Tool):
     model: str = "gpt-4o"
     default_subject: str = "Meeting Summary"
 
-    gmail_mcp_url: str = "http://localhost:8083/mcp"
-
-    def openai_client(self):
+    def openai_client(self) -> openai.OpenAI:
         return openai.OpenAI(api_key=OPENAI_API_KEY)
 
-    def load_contacts(self) -> dict:
-        if not os.path.exists(CONTACTS_FILE):
-            logger.warning("Contacts file not found: %s", CONTACTS_FILE)
-            return {}
-
-        with open(CONTACTS_FILE, "r", encoding="utf-8") as file:
-            return json.load(file)
-
     def load_pipeline_data(self) -> dict:
-        if not os.path.exists(TEMP_FILE):
+        """Read the extracted data and calendar results saved by the calendar node."""
+        if not os.path.exists(config.TEMP_FILE):
             return {}
 
-        with open(TEMP_FILE, "r", encoding="utf-8") as file:
+        with open(config.TEMP_FILE, "r", encoding="utf-8") as file:
             data = json.load(file)
 
         extracted_data = data.get("extracted_data")
@@ -64,63 +64,6 @@ class EmailSenderTool(Tool):
             raw = raw.removeprefix("```").removesuffix("```").strip()
 
         return json.loads(raw)
-
-    async def send_email(self, to_address: str, subject: str, body: str) -> None:
-        """Send email via the Gmail MCP server."""
-        await call_mcp(
-            self.gmail_mcp_url,
-            "send_email",
-            {"to_address": to_address, "subject": subject, "body": body},
-        )
-
-    # ── Terminal fallback ────────────────────────────────────────────
-    async def ask_user_terminal(self, prompt: str) -> str:
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(None, input, prompt)
-
-    # ── UI-aware confirmation ────────────────────────────────────────
-    async def ask_confirmation(
-        self,
-        name: str,
-        recipient_type: str,
-        subject: str,
-        current_body: str,
-        session_id: str | None,
-    ) -> tuple[str, str]:
-        """
-        Returns (choice, feedback) where choice is 'Y', 'N', or 'C'.
-        - If a UI session exists, streams the email preview to the browser
-          and waits for the user to click Send / Revise / Cancel.
-        - Otherwise falls back to the terminal Y/N/C prompt.
-        """
-        session = None
-        if session_id:
-            try:
-                from src.session import sessions
-                session = sessions.get(session_id)
-            except ImportError:
-                pass
-
-        if session is not None:
-            await session.sse_queue.put({
-                "type": "confirm_email",
-                "name": name,
-                "recipient_type": recipient_type,
-                "subject": subject,
-                "body": current_body,
-            })
-            loop = asyncio.get_running_loop()
-            future = loop.create_future()
-            session.confirm_future = future
-            response = await future
-            return response.get("answer", "C").strip().upper(), response.get("feedback", "").strip()
-        else:
-            self.print_email_preview(name, recipient_type, subject, current_body)
-            choice = (await self.ask_user_terminal("\nSend, revise, or cancel? [Y/N/C]: ")).strip().upper()
-            if choice == "N":
-                feedback = await self.ask_user_terminal("What should change? ")
-                return "N", feedback
-            return choice, ""
 
     def revise_email(
         self,
@@ -157,25 +100,6 @@ Return only the email body.
 
         return response.choices[0].message.content.strip()
 
-    def print_email_preview(
-        self,
-        name: str,
-        recipient_type: str,
-        subject: str,
-        body: str,
-    ) -> None:
-        separator = "-" * 60
-
-        print()
-        print(separator)
-        print(f"Email preview for {name} ({recipient_type})")
-        print(separator)
-        print(f"To: {name}")
-        print(f"Subject: {subject}")
-        print(separator)
-        print(body)
-        print(separator)
-
     async def review_email(
         self,
         name: str,
@@ -188,12 +112,12 @@ Return only the email body.
         current_body = body
 
         while True:
-            choice, feedback = await self.ask_confirmation(
-                name, recipient_type, subject, current_body, session_id
+            choice, feedback = await ask_email_confirmation(
+                session_id, name, recipient_type, subject, current_body
             )
 
             if choice == "Y":
-                await self.send_email(address, subject, current_body)
+                await email_service.send_email(address, subject, current_body)
                 return {"name": name, "email": address, "type": recipient_type, "status": "sent"}
 
             if choice == "N":
@@ -222,6 +146,9 @@ Return only the email body.
         recipient_type = email_data.get("recipient_type") or "attendee"
         address = contacts.get(name)
 
+        # KNOWN BUG (kept as-is in the refactor, see README "Known issues"):
+        # MemoryTool.email_already_sent / record_sent_email do not accept
+        # `current_data`, so this raises TypeError for the first email.
         if memory_tool.email_already_sent(memory, name, meeting_title, meeting_date, current_data=extracted_data):
             return "skipped", {
                 "name": name,
@@ -248,7 +175,7 @@ Return only the email body.
 
             if result.get("status") == "sent":
                 memory_tool.record_sent_email(memory, name, meeting_title, meeting_date, current_data=extracted_data)
-                memory_tool.save_memory(memory)
+                save_memory(memory)
 
                 return "sent", result
 
@@ -314,9 +241,9 @@ Return only the email body.
         session_id: str | None = getattr(invoke_context, "conversation_id", None)
 
         memory_tool = MemoryTool(name="MemoryToolRef")
-        memory = memory_tool.load_memory()
+        memory = load_memory()
 
-        contacts = self.load_contacts()
+        contacts = load_contacts()
 
         subject = data.get("subject") or self.default_subject
         emails = data.get("emails") or []
