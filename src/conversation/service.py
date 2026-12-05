@@ -17,7 +17,8 @@ import logging
 
 import openai
 
-from src.agent.meeting_agent import AGENT_MODEL, AgentBudgetExceeded, MeetingAgent
+from src.agent.meeting_agent import AgentBudgetExceeded, EmailPolicy, MeetingAgent
+from src.agent.tool_schemas import READ_ONLY_TOOLS
 from src.clock import date_context
 from src.config import OPENAI_API_KEY
 from src.conversation.context import history_messages, state_json
@@ -95,14 +96,22 @@ class ConversationRunner:
         if decision.intent == Intent.NEW_MEETING:
             await self._process_meeting(text, decision)
         elif decision.intent == Intent.QUESTION:
-            await self._answer(text)
+            await self._answer(text, decision)
         elif decision.intent == Intent.ACTION:
             await self._act(text, decision)
         else:
             await self.say(decision.clarification, kind="clarification")
 
     def _agent(self, decision: Decision) -> MeetingAgent:
-        return MeetingAgent(session_id=self.session_id, recorder=self.recorder, allowed_tools=decision.tools)
+        # Follow-up emails to someone already emailed are only possible in a user's follow-up
+        # request (never when meeting notes are processed), and only to the people it refers to.
+        policy = EmailPolicy(
+            recipients=decision.email_recipients,
+            follow_ups=decision.intent == Intent.ACTION,
+            another_requested=decision.another_email,
+        )
+        return MeetingAgent(session_id=self.session_id, recorder=self.recorder,
+                            allowed_tools=decision.tools, email_policy=policy)
 
     async def _process_meeting(self, notes: str, decision: Decision) -> None:
         agent = self._agent(decision)
@@ -113,17 +122,18 @@ class ConversationRunner:
                 self.store.add_message(self.conversation, ChatMessage(
                     role="assistant", content=summary, kind="summary", run_id=self.run_record.run_id))
 
-    async def _answer(self, question: str) -> None:
-        """Informational question: one LLM call WITHOUT tools, so no external action is possible."""
+    async def _answer(self, question: str, decision: Decision) -> None:
+        """
+        Informational question: the model may only use READ-ONLY tools (e.g. contacts lookup).
+        Whatever the decision says, write tools are removed here, and the agent refuses any
+        tool not in its allowed set, so a question can never send, create or delete anything.
+        """
         system = ANSWER_PROMPT.format(date_context=date_context(), state=state_json(self.conversation))
-        response = await self.client.chat.completions.create(
-            model=AGENT_MODEL,
-            messages=[{"role": "system", "content": system},
-                      *history_messages(self.conversation, self.run_record.run_id),
-                      {"role": "user", "content": question}],
-        )
-        answer = (response.choices[0].message.content or "").strip() or "I don't have an answer to that."
-        await self.say(answer, kind="answer")
+        agent = MeetingAgent(session_id=self.session_id, recorder=self.recorder,
+                             allowed_tools=decision.tools & READ_ONLY_TOOLS)
+        answer = await agent.perform_actions(
+            system, history_messages(self.conversation, self.run_record.run_id), question)
+        await self.say((answer or "").strip() or "I don't have an answer to that.", kind="answer")
 
     async def _act(self, request: str, decision: Decision) -> None:
         system = ACTION_PROMPT.format(date_context=date_context(), state=state_json(self.conversation))

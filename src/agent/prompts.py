@@ -13,7 +13,8 @@ Given raw meeting notes, you must complete these steps IN ORDER:
    - If there's a next meeting mentioned: call create_calendar_event
    - If an event was cancelled: call delete_calendar_event
 
-3. Finally: call format_summary with a clean, structured meeting summary
+3. Finally: call format_summary with a clean, structured meeting summary (Markdown: short
+   headings, bullet lists, **bold** for names and dates)
 
 Important rules:
 - Never call send_email_with_confirmation again for a person whose email was
@@ -23,7 +24,12 @@ Important rules:
 - Be concise in reasoning between tool calls
 - Use the reference date below to resolve relative dates and dates without a year;
   always pass dates to tools as YYYY-MM-DD
-- The summary should include: meeting title, date, attendees, decisions, action items, calendar updates
+- The summary should include: meeting title, date, attendees, decisions, action items, and the next
+  meeting AS MENTIONED IN THE NOTES ("Next meeting (from the notes): ...").
+- Do NOT say in the summary whether emails were sent or calendar events were created, scheduled or
+  deleted: the application appends the actual outcome of every action, taken from its execution records.
+- After format_summary, reply with one short sentence; do not repeat the summary.
+- To check whether someone is in the contacts, use lookup_contact (read-only).
 - IMPORTANT: when calling send_email_with_confirmation, ALWAYS fill in next_meeting_title,
   next_meeting_date (YYYY-MM-DD), next_meeting_time (HH:MM), and next_meeting_location if a
   next meeting is mentioned in the notes. This attaches a calendar invite (.ics) to the email

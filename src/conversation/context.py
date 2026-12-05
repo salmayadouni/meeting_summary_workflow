@@ -33,6 +33,8 @@ def _action(action: ActionRecord) -> dict:
         entry["reason"] = action.reason
     if action.approval:
         entry["approval"] = {"decision": action.approval.decision, "revisions": action.approval.revisions}
+        if action.approval.resend:
+            entry["approval"]["resend"] = True   # the user had to confirm sending again
     if action.result is not None:
         entry["result"] = action.result
     return entry

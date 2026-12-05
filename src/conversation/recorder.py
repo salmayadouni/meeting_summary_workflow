@@ -16,6 +16,8 @@ from src.conversation.sanitize import sanitize
 RESULT_FIELDS = (
     "status", "name", "to", "reason", "detail", "similarity", "calendar_invite_attached", "warning",
     "title", "date", "time", "location", "meet_link", "was_at", "errors",
+    "email_kind", "resend", "previous", "hint",
+    "candidates", "count", "contacts", "query", "email", "summary",
 )
 REJECTED = {"invalid_arguments", "unknown_tool", "not_allowed"}
 EMAIL_STATUSES = {

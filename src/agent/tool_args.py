@@ -18,6 +18,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator
 
+from src.services.email_ledger import EMAIL_KINDS
 from src.services.ics import parse_datetime
 
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
@@ -53,6 +54,9 @@ class SendEmailArgs(ToolArgs):
     body:           Text
     meeting_title:  Text
     meeting_date:   Text
+    # Why this email is sent. Only a label: whether a second email to the same person
+    # about the same meeting may be sent is decided by the ledger, the run's policy and the user.
+    email_kind: Literal[EMAIL_KINDS] = "initial"
     next_meeting_title:    OptionalText = None
     next_meeting_date:     OptionalText = None
     next_meeting_time:     OptionalText = None
@@ -97,11 +101,21 @@ class FormatSummaryArgs(ToolArgs):
     summary: Text
 
 
+class ListContactsArgs(ToolArgs):
+    pass
+
+
+class LookupContactArgs(ToolArgs):
+    name: Text
+
+
 TOOL_ARGS: dict[str, type[ToolArgs]] = {
     "send_email_with_confirmation": SendEmailArgs,
     "create_calendar_event":        CreateCalendarEventArgs,
     "delete_calendar_event":        DeleteCalendarEventArgs,
     "format_summary":               FormatSummaryArgs,
+    "list_contacts":                ListContactsArgs,
+    "lookup_contact":               LookupContactArgs,
 }
 
 

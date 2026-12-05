@@ -117,13 +117,19 @@ In the web version, the run's `conversation_id` is the UI session id, so `EmailS
 
 ### 2. Dynamic agent (web app): `src/api/` → `src/agent/`
 
-GPT-4o gets the raw notes, a system prompt and four tools, and decides which tools to call and in which order. `MeetingAgent` runs the loop and dispatches each call to a handler. The handlers delegate to `src/services`.
+GPT-4o gets the raw notes, a system prompt and six tools (three that change something, two read-only, one internal), and decides which tools to call and in which order. `MeetingAgent` runs the loop and dispatches each call to a handler. The handlers delegate to `src/services`.
 
 | Tool | What it does |
 |---|---|
 | `send_email_with_confirmation` | Duplicate check → preview in the browser → Send / Revise / Cancel → Gmail (with `.ics` invite) → record the outcome |
 | `create_calendar_event` / `delete_calendar_event` | Google Calendar through MCP |
-| `format_summary` | Final summary shown in the UI |
+| `list_contacts` / `lookup_contact` | **Read-only**: names in `contacts.json` (no addresses) / how one name resolves (found, ambiguous with candidates, not found). No MCP call, nothing written |
+| `format_summary` | The meeting summary (Markdown), shown once in the UI with the outcome section appended |
+
+Each tool is classified in `agent/tool_schemas.py` (`TOOL_EFFECTS`: `read`, `write`, `internal`), and
+the permission rules use these sets (`READ_ONLY_TOOLS`, `WRITE_TOOLS`), so a future read tool (meeting
+history, email history, calendar lookup) only needs a schema, an argument model, a handler and the
+`read` label to become available to questions, never to gain write access.
 
 ```mermaid
 sequenceDiagram
@@ -177,12 +183,41 @@ call with different arguments. `send_email_with_confirmation` runs a fixed seque
 
 | Gmail MCP outcome | Returned to the LLM | Recorded | A later run… |
 |---|---|---|---|
-| `{"status": "sent"}` | `sent` | `status: "sent"`, recipient, subject, Gmail message id, timestamp | skips (`already_sent`) |
+| `{"status": "sent"}` | `sent` | `status: "sent"`, kind, recipient, subject, Gmail message id, timestamp, `email_id` | skips (`already_sent`), unless the user explicitly asks for another email (see below) |
 | Tool error reported by the server | `failed` | nothing: Gmail answered, the email was not sent | may retry |
 | Connection lost, timeout, unexpected reply, run cancelled mid-send | `unknown_outcome` | `status: "unknown"` + error | skips (`outcome_unknown`) and asks the user to check the Sent folder |
 | Sent, but the memory file cannot be written | `sent` + `warning` | nothing (logged) | may send again |
 
 4. **Release** the reservation, whatever happened (including cancellation).
+
+**Accidental duplicates vs intentional follow-ups.** An email already sent must not stop the user from
+contacting the same person about the same meeting again on purpose (a reminder, a follow-up, updated or
+corrected information, a resend), but it must still stop *accidental* duplicates, such as the same
+notes processed twice. The difference is who asks and who confirms:
+
+| Situation | Who decides | Result |
+|---|---|---|
+| Meeting notes processed (again) | code: meeting-notes runs never allow follow-ups, whatever `email_kind` the model picks | `skipped` (`already_sent`), no preview, with the previous email's date/subject and a hint that the user can ask explicitly |
+| Follow-up request that does not ask for *another* email ("send the summary to Casey") | intent classifier: `another_email: false` | `skipped` (`already_sent`) |
+| The user explicitly asks for another email ("send him another reminder", "email her anyway", "send the corrected version") | classifier: `another_email: true` (or the agent proposes `email_kind` ≠ `initial` in a follow-up request) | **resend approval**: the preview says the person was already emailed and shows the previous email (date, subject, kind, address, count); **Send again** is required |
+| A previous attempt has an unknown outcome | code | always `skipped` (`outcome_unknown`): never retried automatically, even on request |
+| An email to the same person and meeting is being reviewed or sent elsewhere | code (in-flight reservation) | always `skipped` (`in_progress`) |
+
+The model can *propose* a follow-up (`email_kind`: `reminder`, `follow_up`, `update`, `correction`,
+`resend`), but it cannot bypass the protection: follow-ups exist only in a user's follow-up request,
+only for the people that request refers to (`not_allowed` otherwise), and only after the user's
+explicit resend approval, which the backend enforces:
+
+- Every preview carries a new `approval_id` (`confirm_email` event). `/confirm` refuses (409) an answer
+  carrying another preview's id, so a delayed or replayed answer can never approve a different email,
+  or the revised version of the same one, and an approval cannot be used twice.
+- For a resend, "Send" is only accepted with this preview's `approval_id` **and** `resend_confirmed:
+  true`; a plain `{"answer": "Y"}` (an older client, a replayed request) is refused. Revise produces a
+  new preview that needs a new "Send again"; Cancel sends nothing. The check is repeated in
+  `src/session.py` after the answer arrives, whoever delivered it.
+- Each send appends its own entry (`kind`, `email_id`, and `follows`: the `email_id`, Gmail message id
+  and timestamp of the email it follows). The original entry is never modified. Entries written before
+  kinds existed count as initial emails.
 
 Memory writes go through `memory_transaction()`: re-read the file, append, write atomically
 (temp file + `os.replace`). The fixed workflow's sender now records the same way, so a long human
@@ -278,12 +313,53 @@ re-checks the allowed tools before every call:
 | Intent | Tools offered and allowed | Notes |
 |---|---|---|
 | `new_meeting` | all meeting tools | same flow as before; a long first message (≥ 200 chars or ≥ 4 lines) skips the classifier |
-| `question` | **none** (no `tools` parameter in the request) | cannot send, create or delete anything, whatever the model replies |
-| `action` | only the operations the user named (`send_email` → `send_email_with_confirmation`, …) | validation, deduplication and email approval apply as usual; any other tool is refused (`not_allowed`) and recorded |
+| `question` | **read-only tools only** (`list_contacts`, `lookup_contact`) | cannot send, create or delete anything, whatever the model replies: write tools are not offered, and `conversation/service.py` and `MeetingAgent._execute` refuse them (`not_allowed`, recorded) if the model asks anyway |
+| `action` | the operations the user named (`send_email` → `send_email_with_confirmation`, …) + read-only tools | validation, deduplication and email approval apply as usual; any other tool is refused (`not_allowed`) and recorded. An email goes only to the `recipients` the classifier resolved ("him", "her", "it" are resolved from the previous 6 messages and the chat's email records); `another_email` allows a follow-up behind a resend approval (see [above](#2-dynamic-agent-web-app-srcapi--srcagent)) |
 | `unclear` | none | a clarification question is returned |
 
-It fails closed: a classifier error or invalid JSON, an action with no named operation, or an action
-before any meeting has been processed all lead to a clarification question.
+It fails closed: a classifier error or invalid JSON, an action with no named operation, an action
+before any meeting has been processed, an email request whose recipient could not be resolved, or a
+recipient who is neither in this chat, in the meeting notes nor in the contacts all lead to a
+clarification question.
+
+**Accurate replies.** The state given to the model says which records belong to *earlier* messages,
+and the prompts spell out what each status means: an action done in this request (a tool result with
+status `sent`), one done earlier (`completed` record), one skipped by the ledger (nothing sent at that
+time; `previous` gives the date and subject of the email that was sent before, possibly in another chat),
+one cancelled by the user, and one never attempted (no record). The model must not claim an email was
+sent without a record or tool result saying so.
+
+**Contacts** (`services/contacts.py`). Every component (agent, fixed workflow, Calendar MCP server,
+intent routing) resolves names with `resolve_contact`: case-insensitive and whitespace-tolerant
+(`"  casey   MARTIN "` is `Casey Martin`); a first name matches a single full-name contact, and the reverse.
+Two or more matches → **ambiguous**: no email preview, the result lists the candidates and the user
+is asked which one. No match → `not found`. An address is only ever taken from the file. The file is
+re-read on every lookup (edits apply at once); invalid entries are ignored with a warning.
+
+**One grounded summary per run.** The agent's `format_summary` text is the run's only summary: one
+`result` event, one stored message (the model's closing sentence is not a second summary; the
+`format_summary` call stays in the action records). The model writes the meeting content only;
+`agent/outcomes.py` appends **"Actions taken by the assistant"**, generated from the action records:
+each email as *sent* / *not sent (reason)* / *outcome unknown*, each calendar event *created* /
+*not created (reason)* / *deleted*, and "No calendar event was created: a meeting mentioned in the
+notes is not in your calendar" when nothing was created. A sentence in the model's prose such as
+"the meeting was scheduled" can therefore never stand without the records saying what happened.
+
+**Agent chat UI** (`frontend/agent/index.html`, pure logic in `frontend/agent/chat.js`):
+
+- *Layout*: the sidebar and the input stay in place, and only the message list scrolls (`min-height: 0`
+  on the flex column, which otherwise grows past the viewport and is clipped). New content scrolls the
+  list only if you are already near the bottom; your own message always does.
+- *Long messages* are collapsed with **Show more / Show less**, never cut.
+- *Markdown* (summaries, answers, clarifications): headings, bold, italic, inline code, bullet and
+  numbered lists (nested), paragraphs and line breaks. The text is HTML-escaped **first**, then only
+  that fixed set of tags is generated: no link, image, attribute or raw HTML from the model.
+- *Tool cards* are matched by `call_id` and show the recorded status (`tool_result.action`): running,
+  awaiting approval, sent / created / deleted / completed, skipped, cancelled, failed, outcome unknown,
+  with a one-line reason when it did not succeed. Click a card for its (sanitised) arguments and result.
+- *Reopening a chat* from the sidebar rebuilds it from `GET /conversations/{id}` (messages, action
+  records, one summary per run, also for chats saved before this change); the browser snapshot is only
+  a fallback when the server no longer has the conversation.
 
 **What the LLM sees on a follow-up** (`conversation/context.py`): the latest meeting's notes (≤ 6,000
 chars) and summary (≤ 3,000), every action record (tool, validated arguments with the email body cut
@@ -452,7 +528,7 @@ Local files at the project root (all git-ignored):
 | File | Content |
 |---|---|
 | `credentials.json` | OAuth client ID of type *Desktop app*, downloaded from Google Cloud Console |
-| `contacts.json` | `{"Alice": "alice@example.com", "Bob": "bob@example.com"}`. Names must match how people are written in the notes |
+| `contacts.json` | `{"Alice": "alice@example.com", "Bob": "bob@example.com"}`. Matched case-insensitively; a first name matches a full name if only one contact has it |
 | `token.json` | Created automatically after the first OAuth consent |
 | `company_memory.json` | Created automatically |
 
@@ -498,10 +574,10 @@ Every automated test is **offline**. A dummy API key is forced, data files are r
 | Category | Files | What is real | What is faked |
 |---|---|---|---|
 | Unit tests | `test_deduplication.py`, `test_ics.py`, `test_mcp_security.py` | pure functions, MCP server settings | nothing needed |
-| Mocked integration tests | `test_agent.py`, `test_tool_args.py`, `test_conversation.py`, `test_api.py`, `test_workflow_tools.py`, `test_workflow_app.py`, `test_clock.py` | agent loop and tool dispatch, both FastAPI servers and their UIs, SSE streams, session cleanup, the full Graphite pipeline, memory files | OpenAI clients, `call_mcp` |
+| Mocked integration tests | `test_agent.py`, `test_tool_args.py`, `test_conversation.py`, `test_follow_up_emails.py`, `test_contacts.py`, `test_read_only_tools.py`, `test_grounded_summary.py`, `test_api.py`, `test_workflow_tools.py`, `test_workflow_app.py`, `test_clock.py` | agent loop and tool dispatch, both FastAPI servers and their UIs, SSE streams, session cleanup, the full Graphite pipeline, memory files | OpenAI clients, `call_mcp` |
 | MCP server tests | `test_calendar_server.py`, `test_gmail_server.py` | MCP tool code, MIME building, event-loop responsiveness | Google client (with simulated latency) |
 | Local protocol integration | `test_mcp_transport.py` | MCP client ↔ Calendar MCP server over streamable HTTP on localhost | Google client |
-| Frontend logic | `test_frontend.py` → `tests/frontend/*.test.js` (Node's built-in runner, no npm) | chat input lifecycle and SSE parsing (`frontend/agent/chat.js`); inline scripts of both pages parse | browser DOM (skipped if Node is absent) |
+| Frontend logic | `test_frontend.py` → `tests/frontend/*.test.js` (Node's built-in runner, no npm) | chat input lifecycle, SSE parsing, safe Markdown (XSS cases), action statuses, auto-scroll, Show more, conversation restore (`frontend/agent/chat.js`); inline scripts of both pages parse | browser DOM (skipped if Node is absent) |
 | **Real external API tests** | **none automated** | OpenAI, Gmail, Google Calendar, OAuth | n/a |
 
 Tests named `test_regression_*` reproduce a bug that has since been fixed.
@@ -514,6 +590,18 @@ Tests named `test_regression_*` reproduce a bug that has since been fixed.
    In the same chat, ask "Who did not get an email, and why?" (answered from the records, no tool card,
    nothing sent), then "Send the summary to <someone who was cancelled>" (one preview, only the email
    tool is offered). **New chat** must not know the previous meeting.
+   Then ask for a follow-up to someone who *was* emailed: "Send Casey another reminder about the login
+   fix" (or, after an answer mentioning Casey, "Yes, please send another email" / "Email him anyway").
+   The preview must say Casey was already emailed, show the previous email's date and subject, and
+   offer **Send again**; Cancel must send nothing, Revise must show a new preview that again needs
+   **Send again**, and after sending, `company_memory.json` must contain a second entry with
+   `"kind": "reminder"` and a `follows` link, the first entry unchanged. "Send it to Taylor" (nobody in
+   the meeting or contacts) must get a clarification question.
+   Chat UI: paste long notes, scroll up while the run continues (the list must not jump), check that
+   the input stays visible, that **Show more** expands your message, that the summary renders headings
+   and lists with an "Actions taken by the assistant" section matching the tool cards, and that a
+   cancelled email's card says *cancelled*. Ask "Which contacts do I have?" (one `list_contacts` card,
+   nothing sent). Reload the page and reopen the chat from the sidebar: one summary, same statuses.
 5. Run `uv run python main.py notes.txt` and answer `Y` / `N` / `C` in the terminal.
 6. Start the pipeline UI (`uv run uvicorn src.api.workflow_app:app --port 8001`), open http://localhost:8001 with new notes, and review the email preview in the browser.
 
@@ -544,12 +632,15 @@ Next meeting: March 10 at 10:00 on Zoom.
 This is a prototype for a single user running locally, not a production service.
 
 - **Local JSON files** for memory and contacts. Writes re-read the file and replace it atomically, which is safe between runs in one process (one event loop) but not between *processes* (e.g. the CLI and a web server writing at the same moment).
-- **People are identified by name only.** Two people with the same name are treated as one, and a name must match `contacts.json` exactly.
+- **People are identified by name only.** Two contacts with the same full name cannot both be stored; a first name shared by several contacts is *ambiguous* and needs the full name. Nicknames and spelling variants ("Rob" for "Robin") are not matched. The Calendar server silently leaves out an attendee it cannot resolve (the event is still created).
 - **Hard-coded context:** events last one hour, and the team name "Binome" appears in prompts and email signatures. (The date and timezone are no longer hard-coded: see [Dates and timezone](#dates-and-timezone).) Whether the model resolves relative deadlines correctly from the reference dates it is given is not tested automatically: that would need the real model.
 - **Single process:** UI sessions, the "one run per conversation" guard and the email in-flight reservations live in the process, so only a single Uvicorn worker is supported.
-- **Conversations** are JSON files (`conversations/`, git-ignored, never deleted automatically). They contain meeting notes and email drafts. The sidebar keeps a rendered snapshot in the browser; a conversation whose file was deleted can be viewed but not continued.
-- **Intent routing depends on a classifier.** Misclassification is contained by code (questions get no tools, actions only the named ones, emails still need approval), but a mislabelled request can still be refused or need a clarification. The quality of real answers and classifications is not tested automatically (it needs the real model).
+- **Conversations** are JSON files (`conversations/`, git-ignored, never deleted automatically). They contain meeting notes and email drafts. Reopened chats are rebuilt from the server; the sidebar list and a rendered snapshot (fallback) are kept in the browser's `localStorage`, so a conversation whose file was deleted can be viewed but not continued.
+- **Intent routing depends on a classifier.** Misclassification is contained by code (questions get no tools, actions only the named ones, emails still need approval), but a mislabelled request can still be refused or need a clarification. The quality of real answers and classifications, including how well "him", "her" or "another one" are resolved, is not tested automatically (it needs the real model); the tests check what the code does with the classifier's answer.
+- **Follow-up emails.** A recipient is checked against the chat's email records, the meeting notes and the contacts by (first) name, so two people with the same first name are not told apart. A group request ("remind everyone who was absent") works only if the classifier lists the names. Every follow-up needs its own "Send again" in the browser (or `Y` after the warning in the terminal); there is no limit on how many reminders the user may send. An email whose outcome is unknown can only be sent again after its entry is removed from `company_memory.json`, as before.
 - **No authentication** on the web API or the MCP servers. Both MCP servers are bound to `127.0.0.1` (see [Network exposure](#how-the-mcp-servers-talk-to-google)), which keeps them off the network but does not authenticate local processes.
+- **The Markdown renderer is deliberately small**: no tables, links, block quotes or code blocks (shown as plain text).
+- **Outcome section wording is fixed** (English), and the model's own prose is not rewritten: a false claim in it is contradicted by the section below it, not removed.
 - The workflow's `MemoryTool` appends decisions and action items on every run, even for the same notes.
 - **Pipeline UI progress is coarse.** `workflow.invoke()` only yields the final output, so the pipeline
   panel does not show real per-node progress. As in the original server, that output is reported under
