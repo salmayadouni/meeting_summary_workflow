@@ -9,59 +9,28 @@ Run with:  uv run uvicorn src.api.app:app --reload
 """
 
 import asyncio
-import json
 import uuid
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
 
 from src.agent.meeting_agent import MeetingAgent
-from src.config import FRONTEND_DIR
-from src.session import UISession, sessions
+from src.api.common import RunRequest, router, sse
+from src.config import AGENT_UI_DIR
+from src.session import UISession, close_session, sessions
 
 # Maximum wait between two agent events (including the user's email review).
 EVENT_TIMEOUT_SECONDS = 120
 
 app = FastAPI(title="Meeting Workflow Agent", version="2.0.0")
-app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
+app.mount("/static", StaticFiles(directory=str(AGENT_UI_DIR)), name="static")
+app.include_router(router)  # /health, /confirm/{session_id}
 
-
-# ── Request models ──────────────────────────────────────────────────
-
-class RunRequest(BaseModel):
-    meeting_notes: str
-
-
-class ConfirmRequest(BaseModel):
-    answer:   str  # "Y" send, "N" revise, "C" cancel
-    feedback: str = ""
-
-
-# ── Routes ──────────────────────────────────────────────────────────
 
 @app.get("/", response_class=HTMLResponse)
 async def serve_ui():
-    return HTMLResponse((FRONTEND_DIR / "index.html").read_text(encoding="utf-8"))
-
-
-@app.get("/health")
-async def health():
-    return {"status": "ok"}
-
-
-@app.post("/confirm/{session_id}")
-async def confirm(session_id: str, body: ConfirmRequest):
-    """Deliver the user's answer to the email the agent is waiting on."""
-    session = sessions.get(session_id)
-    if session is None:
-        raise HTTPException(status_code=404, detail="Session not found.")
-    future = session.confirm_future
-    if future is None or future.done():
-        raise HTTPException(status_code=409, detail="No pending confirmation.")
-    future.set_result({"answer": body.answer.upper(), "feedback": body.feedback})
-    return {"status": "ok"}
+    return HTMLResponse((AGENT_UI_DIR / "index.html").read_text(encoding="utf-8"))
 
 
 @app.post("/run")
@@ -94,47 +63,27 @@ async def run_agent(request: RunRequest):
     )
 
 
-def _sse(event: dict) -> str:
-    return f"data: {json.dumps(event)}\n\n"
-
-
 async def _event_stream(session: UISession, notes: str):
     """Run the agent in the background and forward its queued events until done or error."""
     task: asyncio.Task | None = None
     try:
-        yield _sse({"type": "session", "session_id": session.session_id})
+        yield sse({"type": "session", "session_id": session.session_id})
 
         agent = MeetingAgent(session_id=session.session_id)
         task = asyncio.create_task(agent.run(notes))
 
         while True:
             event = await asyncio.wait_for(session.sse_queue.get(), timeout=EVENT_TIMEOUT_SECONDS)
-            yield _sse(event)
+            yield sse(event)
             if event.get("type") in ("done", "error"):
                 break
 
         await task
 
     except asyncio.TimeoutError:
-        yield _sse({"type": "error", "content": "Agent timed out."})
+        yield sse({"type": "error", "content": "Agent timed out."})
     except Exception as exc:
-        yield _sse({"type": "error", "content": str(exc)})
+        yield sse({"type": "error", "content": str(exc)})
     finally:
         # Runs on completion, error, timeout and client disconnect alike.
-        _close_session(session, task)
-
-
-def _close_session(session: UISession, task: asyncio.Task | None) -> None:
-    """
-    Stop the agent if it is still running and forget the session.
-
-    Without this, an agent waiting for an email confirmation would wait forever
-    once nobody is listening (the session is gone, so /confirm returns 404).
-    Synchronous on purpose: it must not await inside a cancelled generator.
-    """
-    if task is not None and not task.done():
-        task.cancel()
-    future = session.confirm_future
-    if future is not None and not future.done():
-        future.cancel()
-    sessions.pop(session.session_id, None)
+        close_session(session, task)

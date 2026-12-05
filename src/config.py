@@ -22,7 +22,9 @@ TEMP_FILE        = str(PROJECT_ROOT / "temp_pipeline_data.json")   # hand-off be
 CREDENTIALS_FILE = str(PROJECT_ROOT / "credentials.json")          # Google OAuth client secret
 TOKEN_FILE       = str(PROJECT_ROOT / "token.json")                # cached Google OAuth token
 
-FRONTEND_DIR = PROJECT_ROOT / "frontend"
+FRONTEND_DIR     = PROJECT_ROOT / "frontend"
+AGENT_UI_DIR     = FRONTEND_DIR / "agent"      # served by src/api/app.py
+WORKFLOW_UI_DIR  = FRONTEND_DIR / "workflow"   # served by src/api/workflow_app.py
 
 # ── MCP servers ──────────────────────────────────────────────
 CALENDAR_MCP_PORT = 8082

@@ -10,15 +10,10 @@ Emails are reviewed in the terminal (Y send / N revise / C cancel).
 import asyncio
 import logging
 import sys
-import uuid
 
 from loguru import logger
 
-from grafi.common.events.topic_events.publish_to_topic_event import PublishToTopicEvent
-from grafi.common.models.invoke_context import InvokeContext
-from grafi.common.models.message import Message
-
-from src.workflow.pipeline import input_topic, workflow
+from src.workflow.pipeline import publish_meeting_notes, workflow
 
 # Keep the terminal readable: silence Graphite's internal logging.
 logging.getLogger("grafi").setLevel(logging.WARNING)
@@ -59,26 +54,7 @@ async def read_from_input() -> str:
 
 async def run_workflow(meeting_notes: str) -> None:
     """Publish the notes to the pipeline's input topic and print the final summary."""
-    invoke_context = InvokeContext(
-        user_id=uuid.uuid4().hex,
-        conversation_id=uuid.uuid4().hex,
-        invoke_id=uuid.uuid4().hex,
-        assistant_request_id=uuid.uuid4().hex,
-    )
-
-    message = Message(role="user", content=meeting_notes)
-
-    input_event = PublishToTopicEvent(
-        event_id=uuid.uuid4().hex,
-        invoke_context=invoke_context,
-        publisher_name="user",
-        publisher_type="external",
-        topic_name=input_topic.name,
-        data=[message],
-        consumed_events=[],
-    )
-
-    input_event = await input_topic.publish_data(input_event)
+    input_event = await publish_meeting_notes(meeting_notes)
 
     async for result in workflow.invoke(input_event, is_sequential=False):
         for output_message in result.data:

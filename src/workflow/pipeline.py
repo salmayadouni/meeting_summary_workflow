@@ -5,8 +5,16 @@ Fixed architecture: an event-driven Graphite pipeline with a fixed order of step
                 → EmailSender (human review) → Formatter (LLM) → output_topic
 
 Each node subscribes to one topic and publishes its result to the next one.
+
+Note: the topics and workflow below are module-level objects. They can be
+invoked many times, but only from one asyncio event loop (see README).
 """
 
+import uuid
+
+from grafi.common.events.topic_events.publish_to_topic_event import PublishToTopicEvent
+from grafi.common.models.invoke_context import InvokeContext
+from grafi.common.models.message import Message
 from grafi.nodes.node import Node
 from grafi.tools.llms.impl.openai_tool import OpenAITool
 from grafi.tools.tool import Tool
@@ -66,3 +74,28 @@ workflow = (
     .node(formatter_node)
     .build()
 )
+
+
+async def publish_meeting_notes(meeting_notes: str, conversation_id: str | None = None) -> PublishToTopicEvent:
+    """
+    Publish the notes to the input topic and return the event to pass to `workflow.invoke`.
+
+    `conversation_id` identifies the run; the web server sets it to the UI
+    session id so EmailSenderTool can show its previews in that browser tab.
+    """
+    invoke_context = InvokeContext(
+        user_id=uuid.uuid4().hex,
+        conversation_id=conversation_id or uuid.uuid4().hex,
+        invoke_id=uuid.uuid4().hex,
+        assistant_request_id=uuid.uuid4().hex,
+    )
+    input_event = PublishToTopicEvent(
+        event_id=uuid.uuid4().hex,
+        invoke_context=invoke_context,
+        publisher_name="user",
+        publisher_type="external",
+        topic_name=input_topic.name,
+        data=[Message(role="user", content=meeting_notes)],
+        consumed_events=[],
+    )
+    return await input_topic.publish_data(input_event)

@@ -28,6 +28,22 @@ def get_session(session_id: str | None) -> UISession | None:
     return sessions.get(session_id) if session_id else None
 
 
+def close_session(session: UISession, task: asyncio.Task | None) -> None:
+    """
+    Stop the background run if it is still going and forget the session.
+
+    Without this, a run waiting for an email confirmation would wait forever
+    once nobody is listening (the session is gone, so /confirm returns 404).
+    Synchronous on purpose: it must not await inside a cancelled generator.
+    """
+    if task is not None and not task.done():
+        task.cancel()
+    future = session.confirm_future
+    if future is not None and not future.done():
+        future.cancel()
+    sessions.pop(session.session_id, None)
+
+
 async def ask_email_confirmation(
     session_id: str | None,
     name: str,
