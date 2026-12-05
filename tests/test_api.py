@@ -7,8 +7,9 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
+from src.api import app as app_module
 from src.api.app import app
-from src.session import UISession, sessions
+from src.session import UISession, ask_email_confirmation, sessions
 
 AGENT_CLASS_TARGET = "src.api.app.MeetingAgent"
 
@@ -86,6 +87,57 @@ class ApiTests(unittest.TestCase):
         self.assertEqual([e["type"] for e in events], ["session", "tool_call", "result", "done"])
         self.assertEqual(FakeAgent.received_notes, ["Notes here"])
         self.assertNotIn(events[0]["session_id"], sessions)
+
+
+
+class WaitingAgent:
+    """An agent that asks for an email confirmation and waits for the answer (as the real one does)."""
+
+    task: asyncio.Task | None = None
+
+    def __init__(self, session_id: str | None = None):
+        self.session_id = session_id
+
+    async def run(self, meeting_notes: str) -> None:
+        WaitingAgent.task = asyncio.current_task()
+        await ask_email_confirmation(self.session_id, "Alice", "attendee", "Subject", "Body")
+
+
+class StreamCleanupTests(unittest.IsolatedAsyncioTestCase):
+    """What happens to the agent when the SSE stream stops before the agent is done."""
+
+    def setUp(self) -> None:
+        WaitingAgent.task = None
+        self.session = UISession(session_id="slow-user")
+        sessions[self.session.session_id] = self.session
+        self.addCleanup(sessions.pop, self.session.session_id, None)
+        for target, value in [("MeetingAgent", WaitingAgent), ("EVENT_TIMEOUT_SECONDS", 0.05)]:
+            patcher = patch.object(app_module, target, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    async def assert_agent_stopped_and_session_closed(self) -> None:
+        done, _ = await asyncio.wait({WaitingAgent.task}, timeout=1)
+        self.assertTrue(done, "agent task is still waiting for a confirmation that can never arrive")
+        self.assertTrue(WaitingAgent.task.cancelled())
+        self.assertTrue(self.session.confirm_future.cancelled())
+        self.assertNotIn(self.session.session_id, sessions)
+
+    async def test_regression_timeout_cancels_agent_and_pending_confirmation(self):
+        events = [json.loads(chunk[len("data: "):]) async for chunk in app_module._event_stream(self.session, "notes")]
+
+        self.assertEqual([e["type"] for e in events], ["session", "confirm_email", "error"])
+        self.assertEqual(events[-1]["content"], "Agent timed out.")
+        await self.assert_agent_stopped_and_session_closed()
+
+    async def test_regression_client_disconnect_cancels_agent(self):
+        stream = app_module._event_stream(self.session, "notes")
+        await anext(stream)  # session
+        await anext(stream)  # confirm_email: the user closes the tab instead of answering
+
+        await stream.aclose()
+
+        await self.assert_agent_stopped_and_session_closed()
 
 
 if __name__ == "__main__":

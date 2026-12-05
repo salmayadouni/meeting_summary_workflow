@@ -100,6 +100,7 @@ def _sse(event: dict) -> str:
 
 async def _event_stream(session: UISession, notes: str):
     """Run the agent in the background and forward its queued events until done or error."""
+    task: asyncio.Task | None = None
     try:
         yield _sse({"type": "session", "session_id": session.session_id})
 
@@ -119,4 +120,21 @@ async def _event_stream(session: UISession, notes: str):
     except Exception as exc:
         yield _sse({"type": "error", "content": str(exc)})
     finally:
-        sessions.pop(session.session_id, None)
+        # Runs on completion, error, timeout and client disconnect alike.
+        _close_session(session, task)
+
+
+def _close_session(session: UISession, task: asyncio.Task | None) -> None:
+    """
+    Stop the agent if it is still running and forget the session.
+
+    Without this, an agent waiting for an email confirmation would wait forever
+    once nobody is listening (the session is gone, so /confirm returns 404).
+    Synchronous on purpose: it must not await inside a cancelled generator.
+    """
+    if task is not None and not task.done():
+        task.cancel()
+    future = session.confirm_future
+    if future is not None and not future.done():
+        future.cancel()
+    sessions.pop(session.session_id, None)
