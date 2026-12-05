@@ -20,6 +20,7 @@ MEMORY_FILE      = str(PROJECT_ROOT / "company_memory.json")       # persistent 
 CONTACTS_FILE    = str(PROJECT_ROOT / "contacts.json")             # {"Name": "email@domain"}
 CREDENTIALS_FILE = str(PROJECT_ROOT / "credentials.json")          # Google OAuth client secret
 TOKEN_FILE       = str(PROJECT_ROOT / "token.json")                # cached Google OAuth token
+CONVERSATIONS_DIR = str(PROJECT_ROOT / "conversations")          # agent chats: messages, runs, action records
 
 FRONTEND_DIR     = PROJECT_ROOT / "frontend"
 AGENT_UI_DIR     = FRONTEND_DIR / "agent"      # served by src/api/app.py

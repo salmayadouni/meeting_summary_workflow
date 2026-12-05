@@ -9,11 +9,11 @@ Shared by both architectures. Sections:
 
 import json
 import os
-import tempfile
 from contextlib import contextmanager
 from typing import Iterator
 
 from src import config
+from src.services.jsonfile import write_json_atomic
 
 MEMORY_SECTIONS = ("decisions", "action_items", "created_calendar_events", "sent_emails")
 
@@ -36,20 +36,8 @@ def load_memory() -> dict:
 
 
 def save_memory(memory: dict) -> None:
-    """
-    Write memory atomically: to a temporary file in the same directory, then
-    `os.replace`. A crash mid-write leaves the previous file intact instead of
-    a truncated JSON file that would break every later run.
-    """
-    directory = os.path.dirname(config.MEMORY_FILE) or "."
-    fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".memory-", suffix=".json")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as file:
-            json.dump(memory, file, ensure_ascii=False, indent=2)
-        os.replace(tmp_path, config.MEMORY_FILE)
-    except BaseException:
-        os.unlink(tmp_path)
-        raise
+    """Write memory atomically (a crash mid-write keeps the previous file)."""
+    write_json_atomic(config.MEMORY_FILE, memory)
 
 
 @contextmanager

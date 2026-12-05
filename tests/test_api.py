@@ -9,9 +9,20 @@ from fastapi.testclient import TestClient
 
 from src.api import app as app_module
 from src.api.app import app
+from src.conversation.models import Intent
+from src.conversation.store import store
 from src.session import UISession, ask_email_confirmation, sessions
 
-AGENT_CLASS_TARGET = "src.api.app.MeetingAgent"
+from tests.helpers import reset_conversation_store
+
+AGENT_CLASS_TARGET = "src.conversation.service.MeetingAgent"
+
+
+def legacy_stream(session: UISession, notes: str):
+    """The stream POST /run produces: a new conversation, the notes processed as a meeting."""
+    conversation = store.create()
+    run = store.begin_run(conversation, notes)
+    return app_module._event_stream(session, conversation, run, notes, force_intent=Intent.NEW_MEETING)
 
 
 def parse_sse(body: str) -> list[dict]:
@@ -19,30 +30,33 @@ def parse_sse(body: str) -> list[dict]:
 
 
 class FakeAgent:
-    """Stands in for MeetingAgent: emits a fixed sequence of events."""
+    """Stands in for MeetingAgent: emits a fixed sequence of events (the runner adds "done")."""
 
     received_notes: list[str] = []
 
-    def __init__(self, session_id: str | None = None):
+    def __init__(self, session_id: str | None = None, **_):
         self.session_id = session_id
+        self.results: list[str] = []
 
-    async def run(self, meeting_notes: str) -> None:
+    async def process_meeting(self, meeting_notes: str) -> None:
         FakeAgent.received_notes.append(meeting_notes)
         queue = sessions[self.session_id].sse_queue
         await queue.put({"type": "tool_call", "tool": "format_summary", "args": {"summary": "ok"}})
         await queue.put({"type": "result", "content": "ok"})
-        await queue.put({"type": "done"})
+        self.results.append("ok")
 
 
 class ApiTests(unittest.TestCase):
     def setUp(self) -> None:
         self.client = TestClient(app)
+        reset_conversation_store()
+        self.addCleanup(reset_conversation_store)
 
     def test_frontend_is_served(self):
         response = self.client.get("/")
         self.assertEqual(response.status_code, 200)
         self.assertIn("text/html", response.headers["content-type"])
-        self.assertIn("fetch('/run'", response.text)
+        self.assertIn("fetch(`/conversations/${currentConversationId}/messages`", response.text)
 
     def test_health(self):
         self.assertEqual(self.client.get("/health").json(), {"status": "ok"})
@@ -95,10 +109,11 @@ class WaitingAgent:
 
     task: asyncio.Task | None = None
 
-    def __init__(self, session_id: str | None = None):
+    def __init__(self, session_id: str | None = None, **_):
         self.session_id = session_id
+        self.results: list[str] = []
 
-    async def run(self, meeting_notes: str) -> None:
+    async def process_meeting(self, meeting_notes: str) -> None:
         WaitingAgent.task = asyncio.current_task()
         await ask_email_confirmation(self.session_id, "Alice", "attendee", "Subject", "Body")
 
@@ -111,8 +126,10 @@ class StreamCleanupTests(unittest.IsolatedAsyncioTestCase):
         self.session = UISession(session_id="slow-user")
         sessions[self.session.session_id] = self.session
         self.addCleanup(sessions.pop, self.session.session_id, None)
-        for target, value in [("MeetingAgent", WaitingAgent), ("EVENT_TIMEOUT_SECONDS", 0.05)]:
-            patcher = patch.object(app_module, target, value)
+        reset_conversation_store()
+        self.addCleanup(reset_conversation_store)
+        for patcher in [patch(AGENT_CLASS_TARGET, WaitingAgent),
+                        patch.object(app_module, "EVENT_TIMEOUT_SECONDS", 0.05)]:
             patcher.start()
             self.addCleanup(patcher.stop)
 
@@ -124,14 +141,14 @@ class StreamCleanupTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(self.session.session_id, sessions)
 
     async def test_regression_timeout_cancels_agent_and_pending_confirmation(self):
-        events = [json.loads(chunk[len("data: "):]) async for chunk in app_module._event_stream(self.session, "notes")]
+        events = [json.loads(chunk[len("data: "):]) async for chunk in legacy_stream(self.session, "notes")]
 
         self.assertEqual([e["type"] for e in events], ["session", "confirm_email", "error", "done"])
         self.assertEqual(events[-2]["content"], "Agent timed out.")
         await self.assert_agent_stopped_and_session_closed()
 
     async def test_regression_client_disconnect_cancels_agent(self):
-        stream = app_module._event_stream(self.session, "notes")
+        stream = legacy_stream(self.session, "notes")
         await anext(stream)  # session
         await anext(stream)  # confirm_email: the user closes the tab instead of answering
 
@@ -155,7 +172,7 @@ class AgentBudgetStreamTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(meeting_agent.openai, "AsyncOpenAI", return_value=client), \
              patch("src.config.AGENT_MAX_ITERATIONS", 4):
             events = [json.loads(chunk[len("data: "):])
-                      async for chunk in app_module._event_stream(session, "notes")]
+                      async for chunk in legacy_stream(session, "notes")]
 
         self.assertEqual([e["type"] for e in events[-2:]], ["error", "done"])
         self.assertEqual(events[-2]["code"], "max_iterations")

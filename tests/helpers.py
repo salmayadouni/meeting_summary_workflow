@@ -3,7 +3,8 @@ Shared test utilities.
 
 Every test that touches the filesystem, MCP servers or OpenAI goes through
 `OfflineTestCase`, which:
-  - redirects the memory and contacts files to a throw-away directory,
+  - redirects the memory and contacts files and the conversations directory
+    to a throw-away directory (and resets the in-process conversation store),
   - replaces the MCP client with an AsyncMock (no real email or calendar call),
 so the suite can never modify personal data or contact Google services.
 """
@@ -25,8 +26,16 @@ logging.disable(logging.CRITICAL)  # expected-error tests would otherwise print 
 PATH_TARGETS = {
     "memory":   "src.config.MEMORY_FILE",
     "contacts": "src.config.CONTACTS_FILE",
+    "conversations": "src.config.CONVERSATIONS_DIR",
 }
 MCP_TARGET = "src.integrations.mcp_client.call_mcp"
+
+
+def reset_conversation_store() -> None:
+    """Forget cached conversations and in-progress runs (each test starts clean)."""
+    from src.conversation.store import store
+    store._cache.clear()
+    store._active.clear()
 
 
 class OfflineTestCase(unittest.IsolatedAsyncioTestCase):
@@ -44,9 +53,14 @@ class OfflineTestCase(unittest.IsolatedAsyncioTestCase):
         self.contacts_path = self.tmp_dir / "contacts.json"
         self.contacts_path.write_text(json.dumps(self.contacts), encoding="utf-8")
 
-        paths = {"memory": self.memory_path, "contacts": self.contacts_path}
+        self.conversations_dir = self.tmp_dir / "conversations"
+        paths = {"memory": self.memory_path, "contacts": self.contacts_path,
+                 "conversations": self.conversations_dir}
         for key, target in PATH_TARGETS.items():
             self._start(patch(target, str(paths[key])))
+
+        reset_conversation_store()
+        self.addCleanup(reset_conversation_store)
 
         self.mcp = AsyncMock(return_value={})
         if self.mock_mcp:

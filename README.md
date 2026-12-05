@@ -20,6 +20,7 @@ services, memory and MCP integrations.
 - **Calendar invite attachment** (agent): emails carry an `.ics` file for the next meeting, built from the meeting the LLM passes or, failing that, the event created earlier in the same run.
 - **Persistent memory** (`company_memory.json`): avoids creating the same event twice and emailing the same person twice about the same meeting.
 - **Real-time web UI** (agent): progress, tool calls and email previews streamed with Server-Sent Events.
+- **Conversations with memory** (agent): ask follow-up questions ("Why wasn't Bob emailed?") or request follow-up actions ("Send the summary to Casey too") in the same chat. Answers come from the notes, the summary and the application's own records of what was executed.
 - **MCP integration**: Gmail and Google Calendar are reached through two small MCP servers rather than called directly.
 
 ---
@@ -37,6 +38,7 @@ flowchart LR
     subgraph Backend["src/"]
         API["Agent server<br/>api/app.py"]
         WAPI["Workflow server<br/>api/workflow_app.py"]
+        CONV["Conversations<br/>conversation/<br/>store · intent · runner · records"]
         AGENT["Dynamic agent<br/>agent/meeting_agent.py"]
         WF["Fixed pipeline<br/>workflow/pipeline.py"]
         SVC["Shared services<br/>memory · deduplication · contacts<br/>ics · email · calendar"]
@@ -52,8 +54,11 @@ flowchart LR
     OPENAI[(OpenAI API)]
     GOOGLE[(Google Calendar<br/>&amp; Gmail APIs)]
     FILES[("JSON files<br/>memory · contacts")]
+    CFILES[("conversations/*.json<br/>messages · runs · actions")]
 
-    UI -- "POST /run (SSE)<br/>POST /confirm" --> API --> AGENT
+    UI -- "POST /conversations/{id}/messages (SSE)<br/>POST /confirm" --> API --> CONV --> AGENT
+    CONV --> CFILES
+    CONV --> OPENAI
     PUI -- "POST /run (SSE)<br/>POST /confirm" --> WAPI --> WF
     CLI --> WF
     AGENT --> SVC
@@ -73,11 +78,12 @@ flowchart LR
 ```
 
 There are **two web interfaces**, one per architecture, each served by its own FastAPI server.
-Both UIs call the same paths (`/run`, `/confirm/{id}`), so the servers run on different ports.
+Both servers expose `/run` and `/confirm/{id}`, so they run on different ports. The agent UI uses the
+conversation endpoints (see [Conversations](#conversations-agent-ui)).
 
 | Interface | File | Server | Port | Architecture |
 |---|---|---|---|---|
-| Agent UI: chat layout with history sidebar, live "thinking" and tool-call cards | `frontend/agent/index.html` | `src/api/app.py` | 8000 | dynamic agent |
+| Agent UI: multi-turn chat (New chat, history sidebar), live "thinking" notes, tool-call cards, answers | `frontend/agent/index.html` | `src/api/app.py` | 8000 | dynamic agent |
 | Pipeline UI: input panel, six-node pipeline panel, summary output | `frontend/workflow/index.html` | `src/api/workflow_app.py` | 8001 | fixed workflow |
 
 Both show the same Send / Revise / Cancel email preview and share `/health` and `/confirm` (`src/api/common.py`).
@@ -216,6 +222,95 @@ user's review of an email. When the stream ends early (timeout, or the browser t
 agent task and any pending confirmation are cancelled and the session is removed, so nothing keeps
 running in the background.
 
+### Conversations (agent UI)
+
+**Before:** a `UISession` lived exactly as long as one SSE stream. It held the stream's queue and the
+pending email approval, and was deleted when the stream ended. Each message started an agent with an
+empty context, and the sidebar "history" was only an HTML snapshot in the browser. The server kept
+no record of what a run had done, so a follow-up question could not be answered.
+
+**Now** conversation state, execution state and transport are separate:
+
+| Concept | Identifier | Lifetime | Where |
+|---|---|---|---|
+| Conversation: ordered user/assistant messages, its runs | `conversation_id` (one per chat) | until deleted; `conversations/<id>.json` | `conversation/store.py`, `models.py` |
+| Run: one per user message; intent, status, error | `run_id` | inside its conversation | `conversation/models.py` |
+| Action record: tool, validated args, status, reason, approval (decision, revisions), compact result, timestamps | `action_id` | inside its run | `conversation/recorder.py` |
+| UI session: SSE queue + pending email approval | `session_id` | one stream | `session.py` (unchanged) |
+| LLM orchestration | | one run | `agent/meeting_agent.py`, `conversation/service.py` |
+
+Action statuses: `pending` · `awaiting_approval` · `completed` · `skipped` · `cancelled` · `failed` ·
+`unknown_outcome`. Run statuses: `running` · `completed` · `failed` · `interrupted`.
+
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant A as FastAPI
+    participant S as ConversationStore
+    participant R as ConversationRunner
+    participant I as intent.classify
+    participant G as MeetingAgent / answer call
+
+    B->>A: POST /conversations (New chat)
+    A->>S: create → conversation_id
+    B->>A: POST /conversations/{id}/messages {content}
+    A->>S: begin_run (409 if a run is in progress)
+    A-->>B: SSE session (session_id, conversation_id, run_id)
+    A->>R: run(text) in a background task
+    R->>I: first message that looks like notes → new_meeting (no LLM call)<br/>otherwise gpt-4o-mini → JSON intent
+    alt new_meeting
+        R->>G: meeting tools · every action recorded
+    else question
+        R->>G: ONE completion WITHOUT tools + compact state → answer
+    else action
+        R->>G: only the tools the user named · every action recorded
+    else unclear
+        R-->>B: clarification question
+    end
+    R->>S: assistant messages, run status (completed / failed / interrupted)
+    A-->>B: SSE … assistant_message / result … done
+```
+
+**Intents are enforced in code.** The classifier (`gpt-4o-mini`, JSON output) only labels the
+message. `conversation/intent.py` decides what each label may do, and `MeetingAgent._execute`
+re-checks the allowed tools before every call:
+
+| Intent | Tools offered and allowed | Notes |
+|---|---|---|
+| `new_meeting` | all meeting tools | same flow as before; a long first message (≥ 200 chars or ≥ 4 lines) skips the classifier |
+| `question` | **none** (no `tools` parameter in the request) | cannot send, create or delete anything, whatever the model replies |
+| `action` | only the operations the user named (`send_email` → `send_email_with_confirmation`, …) | validation, deduplication and email approval apply as usual; any other tool is refused (`not_allowed`) and recorded |
+| `unclear` | none | a clarification question is returned |
+
+It fails closed: a classifier error or invalid JSON, an action with no named operation, or an action
+before any meeting has been processed all lead to a clarification question.
+
+**What the LLM sees on a follow-up** (`conversation/context.py`): the latest meeting's notes (≤ 6,000
+chars) and summary (≤ 3,000), every action record (tool, validated arguments with the email body cut
+to 400 chars, status, reason, approval, and a *compact* result: raw service responses are never
+stored), recent run statuses, and the last 10 chat messages (notes are referenced, not repeated).
+Secret-looking keys and values (tokens, API keys, `Authorization`) are redacted
+(`conversation/sanitize.py`). Credentials never reach the agent anyway: OAuth tokens stay in the MCP
+servers. The answer prompt requires answers from the records only, saying so when something is not
+recorded. Only the final answer is shown or stored, never the model's reasoning.
+
+**Failures are recorded as they happened.** An LLM error or exhausted budget gives a `failed` run
+with its error. A closed tab or a timeout gives an `interrupted` run: an email still awaiting approval
+becomes `cancelled` with that reason, and an action in flight becomes `unknown_outcome`. A run left
+`running` by a server stop is marked `interrupted` the next time the conversation is loaded. The
+conversation is then free for the next message.
+
+**API.** `POST /conversations` → `{conversation_id}` · `GET /conversations/{id}` → messages, runs and
+records · `POST /conversations/{id}/messages {content}` → SSE (adds
+`{"type": "assistant_message", "kind": "answer" | "clarification"}` to the events listed for `/run`).
+`POST /run {meeting_notes}` still works as before: it creates a conversation and processes the notes as
+a meeting.
+
+**In the UI**, user and assistant messages appear in order. Answers and clarification questions are
+labelled bubbles, the agent's progress notes are dashed, tool calls are cards, and the summary is a
+card. You can keep asking questions without reloading, and **New chat** starts a new conversation
+with an empty context.
+
 ### Fixed workflow vs dynamic agent
 
 | | Fixed workflow | Dynamic agent |
@@ -239,15 +334,26 @@ meeting_summary_workflow/
 ├── main.py                      # CLI entry point → fixed workflow
 ├── src/
 │   ├── config.py                # file paths, MCP URLs/ports, OAuth scopes, API key (.env)
-│   ├── session.py               # UI sessions, run cleanup, Send/Revise/Cancel confirmation (browser or terminal)
+│   ├── session.py               # UI sessions (one SSE stream), run cleanup, Send/Revise/Cancel confirmation
+│   ├── clock.py                 # "now" in APP_TIMEZONE, reference-date block for prompts
 │   ├── api/
-│   │   ├── app.py               # agent server (:8000): agent UI, /run (SSE)
+│   │   ├── app.py               # agent server (:8000): agent UI, /conversations…, /run (SSE)
 │   │   ├── workflow_app.py      # workflow server (:8001): pipeline UI, /run (SSE)
 │   │   └── common.py            # shared: /health, /confirm, request models, SSE format
 │   ├── agent/                   # dynamic architecture
-│   │   ├── meeting_agent.py     # MeetingAgent: LLM loop + tool dispatch
+│   │   ├── meeting_agent.py     # MeetingAgent: LLM loop, tool dispatch, iteration budget
 │   │   ├── prompts.py           # system prompt, email-revision prompt
+│   │   ├── tool_args.py         # Pydantic validation of tool arguments
 │   │   └── tool_schemas.py      # OpenAI function-calling schemas
+│   ├── conversation/            # multi-turn chat on top of the agent
+│   │   ├── models.py            # Conversation, Run, ActionRecord, statuses
+│   │   ├── store.py             # in-memory + conversations/<id>.json, one run at a time per chat
+│   │   ├── intent.py            # intent routing, enforced tool permissions
+│   │   ├── service.py           # ConversationRunner: route → execute → record
+│   │   ├── recorder.py          # execution records from tool calls
+│   │   ├── context.py           # what the LLM sees on a follow-up (budgeted)
+│   │   ├── sanitize.py          # redact secrets, cut long values
+│   │   └── prompts.py           # classifier, answer and action prompts
 │   ├── workflow/                # fixed architecture
 │   │   ├── pipeline.py          # Graphite topics, nodes and workflow
 │   │   ├── prompts.py           # extractor and formatter prompts
@@ -272,13 +378,14 @@ meeting_summary_workflow/
 │   └── gmail_server.py          # FastMCP server → Gmail API (port 8083)
 ├── frontend/
 │   ├── agent/index.html         # agent UI (vanilla JS, SSE)
+│   ├── agent/chat.js            # input lifecycle + SSE parsing (unit-tested with Node)
 │   └── workflow/index.html      # pipeline UI (vanilla JS, SSE)
 ├── tests/                       # offline unittest suite
 ├── pyproject.toml / uv.lock    # dependencies (single source of truth) / exact locked versions
 └── .env.example
 ```
 
-**Dependency direction:** `api` → `agent` / `workflow` → `services` → `integrations`. Nothing in `services` depends on a framework (FastAPI, Graphite), so both architectures reuse it.
+**Dependency direction:** `api` → `conversation` → `agent` / `workflow` → `services` → `integrations`. Nothing in `services` depends on a framework (FastAPI, Graphite), so both architectures reuse it.
 
 ---
 
@@ -391,7 +498,7 @@ Every automated test is **offline**. A dummy API key is forced, data files are r
 | Category | Files | What is real | What is faked |
 |---|---|---|---|
 | Unit tests | `test_deduplication.py`, `test_ics.py`, `test_mcp_security.py` | pure functions, MCP server settings | nothing needed |
-| Mocked integration tests | `test_agent.py`, `test_api.py`, `test_workflow_tools.py`, `test_workflow_app.py` | agent loop and tool dispatch, both FastAPI servers and their UIs, SSE streams, session cleanup, the full Graphite pipeline, memory files | OpenAI clients, `call_mcp` |
+| Mocked integration tests | `test_agent.py`, `test_tool_args.py`, `test_conversation.py`, `test_api.py`, `test_workflow_tools.py`, `test_workflow_app.py`, `test_clock.py` | agent loop and tool dispatch, both FastAPI servers and their UIs, SSE streams, session cleanup, the full Graphite pipeline, memory files | OpenAI clients, `call_mcp` |
 | MCP server tests | `test_calendar_server.py`, `test_gmail_server.py` | MCP tool code, MIME building, event-loop responsiveness | Google client (with simulated latency) |
 | Local protocol integration | `test_mcp_transport.py` | MCP client ↔ Calendar MCP server over streamable HTTP on localhost | Google client |
 | Frontend logic | `test_frontend.py` → `tests/frontend/*.test.js` (Node's built-in runner, no npm) | chat input lifecycle and SSE parsing (`frontend/agent/chat.js`); inline scripts of both pages parse | browser DOM (skipped if Node is absent) |
@@ -404,6 +511,9 @@ Tests named `test_regression_*` reproduce a bug that has since been fixed.
 2. Check that the email preview appears, then click Revise, then Send, and that the email arrives with an `invite.ics`.
 3. Check that the "Team Sync" event exists with a Meet link and that "Weekly Check-in" was deleted.
 4. Run the same notes again: each email should come back `skipped` (`already_sent`) without a preview.
+   In the same chat, ask "Who did not get an email, and why?" (answered from the records, no tool card,
+   nothing sent), then "Send the summary to <someone who was cancelled>" (one preview, only the email
+   tool is offered). **New chat** must not know the previous meeting.
 5. Run `uv run python main.py notes.txt` and answer `Y` / `N` / `C` in the terminal.
 6. Start the pipeline UI (`uv run uvicorn src.api.workflow_app:app --port 8001`), open http://localhost:8001 with new notes, and review the email preview in the browser.
 
@@ -436,7 +546,9 @@ This is a prototype for a single user running locally, not a production service.
 - **Local JSON files** for memory and contacts. Writes re-read the file and replace it atomically, which is safe between runs in one process (one event loop) but not between *processes* (e.g. the CLI and a web server writing at the same moment).
 - **People are identified by name only.** Two people with the same name are treated as one, and a name must match `contacts.json` exactly.
 - **Hard-coded context:** events last one hour, and the team name "Binome" appears in prompts and email signatures. (The date and timezone are no longer hard-coded: see [Dates and timezone](#dates-and-timezone).) Whether the model resolves relative deadlines correctly from the reference dates it is given is not tested automatically: that would need the real model.
-- **In-memory sessions:** UI sessions live in a process-local dict, so only a single Uvicorn worker is supported.
+- **Single process:** UI sessions, the "one run per conversation" guard and the email in-flight reservations live in the process, so only a single Uvicorn worker is supported.
+- **Conversations** are JSON files (`conversations/`, git-ignored, never deleted automatically). They contain meeting notes and email drafts. The sidebar keeps a rendered snapshot in the browser; a conversation whose file was deleted can be viewed but not continued.
+- **Intent routing depends on a classifier.** Misclassification is contained by code (questions get no tools, actions only the named ones, emails still need approval), but a mislabelled request can still be refused or need a clarification. The quality of real answers and classifications is not tested automatically (it needs the real model).
 - **No authentication** on the web API or the MCP servers. Both MCP servers are bound to `127.0.0.1` (see [Network exposure](#how-the-mcp-servers-talk-to-google)), which keeps them off the network but does not authenticate local processes.
 - The workflow's `MemoryTool` appends decisions and action items on every run, even for the same notes.
 - **Pipeline UI progress is coarse.** `workflow.invoke()` only yields the final output, so the pipeline

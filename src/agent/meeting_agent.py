@@ -6,12 +6,16 @@ tools (email people, create/delete calendar events, summarise)
 in whatever order the notes require. `MeetingAgent` runs that loop, dispatches
 each tool call to a handler, and streams progress to the browser as SSE events.
 The handlers stay thin: the actual work lives in `src.services`.
+
+The same loop serves follow-up action requests (`perform_actions`), with only
+the tools the request allows. Each tool call is reported to a `RunRecorder`,
+which keeps the conversation's execution records.
 """
 
 import asyncio
 import json
 import logging
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Iterable
 
 import openai
 
@@ -21,6 +25,8 @@ from src.agent.tool_schemas import TOOLS
 from src import config
 from src.clock import date_context
 from src.config import OPENAI_API_KEY
+from src.conversation.models import ActionRecord, Run
+from src.conversation.recorder import RunRecorder
 from src.integrations.mcp_client import McpToolError
 from src.services import calendar_service, email_ledger, email_service
 from src.services.contacts import load_contacts
@@ -42,12 +48,20 @@ class AgentBudgetExceeded(RuntimeError):
 
 
 class MeetingAgent:
-    """Runs the tool-calling loop for one set of meeting notes (one UI session)."""
+    """Runs the tool-calling loop for one run (one UI session)."""
 
-    def __init__(self, session_id: str | None = None, max_iterations: int | None = None):
+    def __init__(
+        self,
+        session_id: str | None = None,
+        max_iterations: int | None = None,
+        recorder: RunRecorder | None = None,
+        allowed_tools: Iterable[str] | None = None,
+    ):
         self.session_id = session_id
         self.max_iterations = max_iterations or config.AGENT_MAX_ITERATIONS
         self.client     = openai.AsyncOpenAI(api_key=OPENAI_API_KEY)
+        # Execution records (a throw-away run when the caller does not keep them).
+        self.recorder   = recorder or RunRecorder(Run(conversation_id=""))
         # Calendar events created by this agent run (used for email invites).
         self._events_created_this_run: list[dict] = []
         self._handlers: dict[str, ToolHandler] = {
@@ -56,52 +70,22 @@ class MeetingAgent:
             "delete_calendar_event":        self._delete_calendar_event,
             "format_summary":               self._format_summary,
         }
+        # Permission check: tools this run may execute (enforced in _execute, not only offered).
+        self.allowed_tools = frozenset(self._handlers if allowed_tools is None else allowed_tools)
+        self._action: ActionRecord | None = None   # record of the tool call in progress
+        self.results: list[str] = []               # summaries shown to the user ("result" events)
 
-    # ── Agent loop ────────────────────────────────────────────────────
+    # ── Entry points ──────────────────────────────────────────────────
 
     async def run(self, meeting_notes: str) -> None:
         """
-        Run the agent until the LLM stops calling tools, for at most
-        `max_iterations` LLM calls. All progress is pushed to the session's SSE
-        queue; a final "done" event is always emitted, after an "error" event
-        if the run failed or ran out of budget.
+        Process one set of meeting notes, for at most `max_iterations` LLM
+        calls. All progress is pushed to the session's SSE queue; a final
+        "done" event is always emitted, after an "error" event if the run
+        failed or ran out of budget.
         """
-        messages: list[Any] = [
-            {"role": "system", "content": f"{SYSTEM_PROMPT}\n{date_context()}"},
-            {"role": "user",   "content": meeting_notes},
-        ]
-
         try:
-            for _ in range(self.max_iterations):
-                response = await self.client.chat.completions.create(
-                    model=AGENT_MODEL,
-                    messages=messages,
-                    tools=TOOLS,
-                    tool_choice="auto",
-                )
-                msg    = response.choices[0].message
-                reason = response.choices[0].finish_reason
-                messages.append(msg)
-
-                if reason == "stop":
-                    if msg.content:
-                        await self.emit({"type": "result", "content": msg.content})
-                    break
-
-                if not msg.tool_calls:
-                    break
-
-                if msg.content:
-                    await self.emit({"type": "agent_thinking", "content": msg.content})
-
-                for tool_call in msg.tool_calls:
-                    messages.append(await self._run_tool_call(tool_call))
-            else:
-                raise AgentBudgetExceeded(
-                    f"Stopped after {self.max_iterations} agent steps without a final answer "
-                    f"(limit AGENT_MAX_ITERATIONS={self.max_iterations}). Actions already completed "
-                    f"are kept; no further tool was called."
-                )
+            await self.process_meeting(meeting_notes)
 
         except AgentBudgetExceeded as exc:
             logger.warning("Agent budget exceeded: %s", exc)
@@ -114,6 +98,53 @@ class MeetingAgent:
         finally:
             await self.emit({"type": "done"})
 
+    async def process_meeting(self, meeting_notes: str) -> None:
+        """The meeting-notes loop. Raises on failure (no "done" event)."""
+        messages: list[Any] = [
+            {"role": "system", "content": f"{SYSTEM_PROMPT}\n{date_context()}"},
+            {"role": "user",   "content": meeting_notes},
+        ]
+        final = await self._loop(messages)
+        if final:
+            await self.emit_result(final)
+
+    async def perform_actions(self, system_prompt: str, history: list[dict], request: str) -> str | None:
+        """A follow-up action request, with only `allowed_tools`. Returns the closing reply."""
+        messages: list[Any] = [{"role": "system", "content": system_prompt}, *history,
+                               {"role": "user", "content": request}]
+        return await self._loop(messages)
+
+    # ── Agent loop ────────────────────────────────────────────────────
+
+    async def _loop(self, messages: list) -> str | None:
+        """Call the LLM and its tools until it stops; return its final text."""
+        tools = [t for t in TOOLS if t["function"]["name"] in self.allowed_tools]
+        for _ in range(self.max_iterations):
+            response = await self.client.chat.completions.create(
+                model=AGENT_MODEL,
+                messages=messages,
+                tools=tools,
+                tool_choice="auto",
+            )
+            msg    = response.choices[0].message
+            reason = response.choices[0].finish_reason
+            messages.append(msg)
+
+            if reason == "stop" or not msg.tool_calls:
+                return msg.content
+
+            if msg.content:
+                await self.emit({"type": "agent_thinking", "content": msg.content})
+
+            for tool_call in msg.tool_calls:
+                messages.append(await self._run_tool_call(tool_call))
+
+        raise AgentBudgetExceeded(
+            f"Stopped after {self.max_iterations} agent steps without a final answer "
+            f"(limit AGENT_MAX_ITERATIONS={self.max_iterations}). Actions already completed "
+            f"are kept; no further tool was called."
+        )
+
     async def _run_tool_call(self, tool_call) -> dict:
         """Execute one tool call, report it to the UI and return the `tool` message for the LLM."""
         name = tool_call.function.name
@@ -125,30 +156,58 @@ class MeetingAgent:
             # Malformed JSON: nothing is executed; the model is told why and may retry.
             await self.emit({"type": "tool_call", "tool": name, "args": {"_raw": (raw or "")[:200]}})
             result: ToolResult = InvalidToolCall(name, "invalid_arguments", [str(exc)]).result
+            self.recorder.rejected(name, {"_raw": (raw or "")[:200]}, result)
         else:
             await self.emit({"type": "tool_call", "tool": name, "args": args})
             result = await self._execute(name, args)
         await self.emit({"type": "tool_result", "tool": name, "result": result})
 
         if name == "format_summary" and isinstance(result, dict) and "summary" in result:
-            await self.emit({"type": "result", "content": result["summary"]})
+            await self.emit_result(result["summary"])
 
         return {"role": "tool", "tool_call_id": tool_call.id, "content": json.dumps(result)}
 
     async def _execute(self, tool_name: str, args: dict) -> ToolResult:
-        """Validate the arguments, then dispatch to the handler. Invalid calls have no side effect."""
+        """
+        Validate the arguments and check the tool is allowed for this run, then
+        dispatch to the handler and record the outcome. Refused calls have no side effect.
+        """
         try:
             valid_args = validate_tool_args(tool_name, args)
         except InvalidToolCall as exc:
             logger.warning("Rejected tool call: %s", exc)
+            self.recorder.rejected(tool_name, args, exc.result)
             return exc.result
-        return await self._handlers[tool_name](valid_args)
+
+        if tool_name not in self.allowed_tools:
+            result = InvalidToolCall(tool_name, "not_allowed", [
+                f"{tool_name} is not allowed for this request. Allowed: {', '.join(sorted(self.allowed_tools)) or 'none'}"
+            ]).result
+            self.recorder.rejected(tool_name, valid_args, result)
+            return result
+
+        action = self._action = self.recorder.start(tool_name, valid_args)
+        try:
+            result = await self._handlers[tool_name](valid_args)
+        except asyncio.CancelledError:
+            raise   # the run is interrupted; the conversation store closes open records
+        except Exception as exc:
+            self.recorder.fail(action, f"{type(exc).__name__}: {exc}")
+            raise
+        finally:
+            self._action = None
+        self.recorder.finish(action, result)
+        return result
 
     async def emit(self, event: dict) -> None:
         """Push an SSE event to the browser (no-op without a UI session)."""
         session = get_session(self.session_id)
         if session:
             await session.sse_queue.put(event)
+
+    async def emit_result(self, content: str) -> None:
+        self.results.append(content)
+        await self.emit({"type": "result", "content": content})
 
     # ── Email tool (deduplication + human in the loop) ────────────────
 
@@ -183,18 +242,27 @@ class MeetingAgent:
         subject        = args["subject"]
         body           = args["body"]
 
+        action = self._action
         while True:
+            if action:
+                self.recorder.awaiting_approval(action)
             choice, feedback = await ask_email_confirmation(
                 self.session_id, name, recipient_type, subject, body
             )
 
             if choice == "Y":
+                if action:
+                    self.recorder.decided(action, "approved")
                 return await self._deliver(claim, address, subject, body, self._next_meeting_invite(args))
 
             if choice == "C":
+                if action:
+                    self.recorder.decided(action, "cancelled")
                 return {"status": "cancelled_by_user", "name": name}
 
             if choice == "N" and feedback:
+                if action:
+                    self.recorder.revised(action, feedback)
                 await self.emit({"type": "agent_thinking", "content": f"Revising email for {name}…"})
                 body = await self._revise_email(body, feedback)
             # Any other answer: show the same email again.

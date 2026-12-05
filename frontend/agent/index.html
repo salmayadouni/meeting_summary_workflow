@@ -188,6 +188,12 @@ body{
   white-space:pre-wrap;word-break:break-word;overflow-wrap:anywhere;}
 .bubble.user .msg-text{background:var(--text);color:#fff;border-color:var(--text);}
 .msg-time{font-family:var(--mono);font-size:.58rem;color:var(--muted);padding:0 .3rem;}
+/* conversational replies vs progress notes */
+.msg-kind{font-family:var(--mono);font-size:.58rem;color:var(--muted);text-transform:uppercase;
+  letter-spacing:.06em;padding:0 .3rem;}
+.bubble.answer .msg-text{border-color:var(--green-dim);}
+.bubble.clarification .msg-text{border-color:#fcd34d;background:var(--amber-bg);}
+.bubble.note .msg-text{background:transparent;border-style:dashed;color:var(--soft);font-size:.78rem;}
 
 /* ── Tool card ── */
 .tool-card{background:var(--surface);border:1px solid var(--border);border-radius:10px;
@@ -319,12 +325,12 @@ textarea::placeholder{color:var(--muted);}
         <div class="side-logo-icon">M</div>
         <div>
           <div class="side-logo-title">Meeting Agent</div>
-          <div class="side-logo-sub">local history</div>
+          <div class="side-logo-sub">conversations</div>
         </div>
       </div>
       <button class="new-chat-btn" onclick="newChat()">
         <span>＋</span>
-        <span>New meeting</span>
+        <span>New chat</span>
       </button>
     </div>
 
@@ -367,7 +373,7 @@ textarea::placeholder{color:var(--muted);}
       <!-- Input -->
       <div class="input-area">
         <div class="input-box">
-          <textarea id="notes" placeholder="Paste your meeting notes here…" spellcheck="false"></textarea>
+          <textarea id="notes" placeholder="Paste meeting notes, or ask a follow-up question about this meeting…" spellcheck="false"></textarea>
           <div class="input-bar">
             <div class="left-btns">
               <button class="sample-btn" id="sampleBtn" onclick="toggleSample()">load sample</button>
@@ -474,8 +480,12 @@ function titleFromNotes(notes) {
   return first.replace(/^Meeting:\s*/i, '').slice(0, 48) || 'New meeting';
 }
 
-function createConversation(notes) {
-  const id = crypto.randomUUID ? crypto.randomUUID() : 'conv_' + Date.now();
+/* A chat = one server-side conversation (stable id); its history and action
+   records live on the server, so follow-up questions can use them. */
+async function createConversation(notes) {
+  const res = await fetch('/conversations', {method: 'POST'});
+  if (!res.ok) throw new Error(`could not start a conversation (HTTP ${res.status}).`);
+  const id = (await res.json()).conversation_id;
   const conv = {
     id,
     title: titleFromNotes(notes),
@@ -598,12 +608,17 @@ function removeLastThinking() {
   updateCurrentConversation();
 }
 
-function addAgentMsg(text) {
+const KIND_LABELS = {answer: 'answer', clarification: 'question for you'};
+
+/* variant: undefined (status / error), 'note' (agent progress), 'answer', 'clarification' */
+function addAgentMsg(text, variant) {
   const msgs = document.getElementById('messages');
+  const label = KIND_LABELS[variant] ? `<div class="msg-kind">${KIND_LABELS[variant]}</div>` : '';
   msgs.innerHTML += `
-    <div class="bubble">
+    <div class="bubble ${variant || ''}">
       <div class="avatar agent-av">AI</div>
       <div class="msg-body">
+        ${label}
         <div class="msg-text">${escapeHtml(text)}</div>
       </div>
     </div>`;
@@ -767,7 +782,7 @@ async function run() {
   if (outcome.status === 'empty') notesEl.focus();
   if (outcome.status === 'rejected') {
     // Not accepted: drop its bubble (the text is back in the input) and say why.
-    document.getElementById(lastUserMsgId)?.remove();
+    if (lastUserMsgId) document.getElementById(lastUserMsgId)?.remove();
     removeLastThinking();
     addAgentMsg('⚠ Message not sent: ' + outcome.error.message + ' Your text is back in the input.');
     setStatus('error', false);
@@ -781,13 +796,7 @@ let lastUserMsgId = null;
 async function sendMessage(notes, accepted) {
   setBusy(true);
   sessionId = null;
-  if (!currentConversationId) {
-    createConversation(notes);
-  }
-
-  lastUserMsgId = addUserMsg(notes);
-  setStatus('running…', true);
-  addThinking('Agent thinking…');
+  lastUserMsgId = null;
   let failed = false;
   let wasAccepted = false;
 
@@ -797,8 +806,12 @@ async function sendMessage(notes, accepted) {
 
     } else if (msg.type === 'agent_thinking') {
       removeLastThinking();
-      addAgentMsg(msg.content);
+      addAgentMsg(msg.content, 'note');
       addThinking('Working…');
+
+    } else if (msg.type === 'assistant_message') {
+      removeLastThinking();
+      addAgentMsg(msg.content, msg.kind);
 
     } else if (msg.type === 'tool_call') {
       removeLastThinking();
@@ -833,12 +846,20 @@ async function sendMessage(notes, accepted) {
   };
 
   try {
-    const res = await fetch('/run', {
+    if (!currentConversationId) {
+      await createConversation(notes);
+    }
+    lastUserMsgId = addUserMsg(notes);
+    setStatus('running…', true);
+    addThinking('Agent thinking…');
+
+    const res = await fetch(`/conversations/${currentConversationId}/messages`, {
       method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({meeting_notes: notes}),
+      body: JSON.stringify({content: notes}),
     });
     if (!res.ok) {
       const e = await res.json().catch(() => ({}));
+      if (res.status === 404) throw new Error('this conversation is no longer on the server. Start a New chat.');
       throw new Error(e.detail || `HTTP ${res.status}`);
     }
     accepted();
