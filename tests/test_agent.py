@@ -460,7 +460,7 @@ class AgentLoopTests(AgentTestCase):
         events = await self.drain()
         self.assertEqual([e["type"] for e in events],
                          ["agent_thinking", "tool_call", "tool_result", "result", "done"])
-        self.assertEqual(events[3]["content"], "All good.")
+        self.assertTrue(events[3]["content"].startswith("All good.\n\n**Actions taken by the assistant**"))
 
         second_call = self.agent.client.chat.completions.create.await_args_list[1].kwargs
         self.assertEqual(second_call["model"], "gpt-4o")
@@ -478,7 +478,8 @@ class AgentLoopTests(AgentTestCase):
         self.assertEqual(call["messages"][1], {"role": "user", "content": "Some notes"})
         self.assertEqual(
             [t["function"]["name"] for t in call["tools"]],
-            ["send_email_with_confirmation", "create_calendar_event", "delete_calendar_event", "format_summary"],
+            ["send_email_with_confirmation", "create_calendar_event", "delete_calendar_event",
+             "list_contacts", "lookup_contact", "format_summary"],
         )
         self.assertEqual([e["type"] for e in await self.drain()], ["result", "done"])
 

@@ -17,7 +17,7 @@ from grafi.tools.tool import Tool
 
 from src.config import OPENAI_API_KEY
 from src.services import email_service
-from src.services.contacts import load_contacts
+from src.services.contacts import AMBIGUOUS, load_contacts, resolve_contact
 from src.services.memory import load_memory, memory_transaction
 from src.session import ask_email_confirmation
 from src.workflow.tools.memory_tool import MemoryTool
@@ -142,7 +142,8 @@ Return only the email body.
         name = email_data.get("recipient_name") or ""
         body = email_data.get("body") or ""
         recipient_type = email_data.get("recipient_type") or "attendee"
-        address = contacts.get(name)
+        contact = resolve_contact(name, contacts)
+        address = contact.email if contact.found else None
 
         if memory_tool.email_already_sent(memory, name, meeting_title, meeting_date):
             return "skipped", {
@@ -151,11 +152,11 @@ Return only the email body.
             }
 
         if not address:
-            logger.warning("Contact not found for recipient: %s", name)
+            logger.warning("Contact not resolved for recipient: %s (%s)", name, contact.status)
 
             return "failed", {
                 "name": name,
-                "reason": "not in contacts file",
+                "reason": contact.explanation() if contact.status == AMBIGUOUS else "not in contacts file",
             }
 
         try:

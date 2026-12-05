@@ -16,6 +16,7 @@ from fastapi import HTTPException
 
 from src.api import app as app_module
 from src.api.app import MessageRequest
+from src.agent.tool_schemas import READ_ONLY_TOOLS
 from src.api.common import ConfirmRequest, confirm
 from src.conversation import intent as intent_module
 from src.conversation.context import conversation_state, history_messages, state_json
@@ -49,6 +50,15 @@ def calls(*tool_calls):
 STOP = fake_completion(None, finish_reason="stop")
 
 
+def offered(call: dict) -> set[str]:
+    return {t["function"]["name"] for t in call.get("tools", [])}
+
+
+def is_answer(call: dict) -> bool:
+    """A follow-up answer: no tools, or only read-only ones (questions never get write tools)."""
+    return "response_format" not in call and "max_tokens" not in call and offered(call) <= READ_ONLY_TOOLS
+
+
 class ScriptedLLM:
     """One fake OpenAI client for every call, routed by the shape of the request."""
 
@@ -60,13 +70,14 @@ class ScriptedLLM:
         self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
 
     async def create(self, **kwargs):
-        self.calls.append(kwargs)
+        # Snapshot the messages: the agent loop keeps appending to the same list after the call.
+        self.calls.append({**kwargs, "messages": list(kwargs.get("messages", []))})
         if "response_format" in kwargs:
             item = self.intents.pop(0)
             if isinstance(item, Exception):
                 raise item
             return fake_completion(json.dumps(item))
-        if "tools" in kwargs:
+        if "tools" in kwargs and not is_answer(kwargs):
             item = self.agent.pop(0)
             if isinstance(item, Exception):
                 raise item
@@ -77,10 +88,11 @@ class ScriptedLLM:
         return item if not isinstance(item, str) else fake_completion(item)
 
     def of(self, kind: str) -> list[dict]:
-        key = {"intent": "response_format", "agent": "tools"}.get(kind)
-        if key:
-            return [c for c in self.calls if key in c]
-        return [c for c in self.calls if "response_format" not in c and "tools" not in c and "max_tokens" not in c]
+        if kind == "intent":
+            return [c for c in self.calls if "response_format" in c]
+        if kind == "agent":
+            return [c for c in self.calls if "tools" in c and not is_answer(c)]
+        return [c for c in self.calls if is_answer(c)]
 
 
 class ConversationTestCase(OfflineTestCase):
@@ -143,7 +155,9 @@ class MeetingThenFollowUpTests(ConversationTestCase):
 
         self.assertEqual(self.llm.of("intent"), [])   # long first message: meeting notes, no classifier call
         self.assertEqual([e["type"] for e in events].count("confirm_email"), 2)
-        self.assertIn({"type": "result", "content": "SUMMARY: demo split in two; Alice slides; Bob docs."}, events)
+        [summary] = [e["content"] for e in events if e["type"] == "result"]   # one summary per run
+        self.assertTrue(summary.startswith("SUMMARY: demo split in two; Alice slides; Bob docs."))
+        self.assertIn("- Email to Bob: **not sent** (cancelled in the review)", summary)
 
         run = store.get(conversation_id).runs[0]
         self.assertEqual((run.intent, run.status), (Intent.NEW_MEETING, RunStatus.COMPLETED))
@@ -170,7 +184,7 @@ class MeetingThenFollowUpTests(ConversationTestCase):
         self.assertEqual(self.gmail_and_calendar_calls(), external_calls)   # no Gmail / Calendar action
 
         [answer_call] = self.llm.of("answer")
-        self.assertNotIn("tools", answer_call)                    # the model could not even request a tool
+        self.assertEqual(offered(answer_call), READ_ONLY_TOOLS)   # only read-only tools could be requested
         system = answer_call["messages"][0]["content"]
         state = json.loads(system.split("CONVERSATION STATE (JSON):\n", 1)[1])
         bob = next(a for a in state["actions"] if a["args"].get("recipient_name") == "Bob")
@@ -205,7 +219,7 @@ class MeetingThenFollowUpTests(ConversationTestCase):
         await self.process_meeting(conversation_id)
         self.mcp.reset_mock()
 
-        self.llm.intents.append({"intent": "action", "actions": ["send_email"]})
+        self.llm.intents.append({"intent": "action", "actions": ["send_email"], "recipients": ["Bob"]})
         self.llm.agent += [
             calls(("delete_calendar_event", {"title": "Team Sync"})),        # not requested: refused
             calls(("send_email_with_confirmation", email("Bob", "absent"))),  # requested: review → sent
@@ -213,8 +227,7 @@ class MeetingThenFollowUpTests(ConversationTestCase):
         ]
         events = await self.send(conversation_id, "Please send the summary to Bob after all.", approvals=["Y"])
 
-        offered = [t["function"]["name"] for t in self.llm.of("agent")[-1]["tools"]]
-        self.assertEqual(offered, ["send_email_with_confirmation"])
+        self.assertEqual(offered(self.llm.of("agent")[-1]) - READ_ONLY_TOOLS, {"send_email_with_confirmation"})
         self.assertEqual([c.args[1] for c in self.mcp.await_args_list], ["send_email"])   # no deletion
         self.assertEqual(events[-2], {"type": "assistant_message", "kind": "answer", "content": "Sent the summary to Bob."})
 
@@ -432,9 +445,12 @@ class ContextBudgetTests(ConversationTestCase):
 class IntentRuleTests(unittest.TestCase):
     def test_enforcement(self):
         cases = [
-            ({"intent": "question"}, True, Decision(Intent.QUESTION)),
-            ({"intent": "action", "actions": ["send_email", "launch_rocket"]}, True,
-             Decision(Intent.ACTION, frozenset({"send_email_with_confirmation"}))),
+            ({"intent": "question"}, True, Decision(Intent.QUESTION, READ_ONLY_TOOLS)),
+            ({"intent": "action", "actions": ["send_email", "launch_rocket"], "recipients": ["Bob"]}, True,
+             Decision(Intent.ACTION, frozenset({"send_email_with_confirmation"}) | READ_ONLY_TOOLS,
+                      email_recipients=frozenset({"Bob"}))),
+            ({"intent": "action", "actions": ["create_calendar_event"]}, True,
+             Decision(Intent.ACTION, frozenset({"create_calendar_event"}) | READ_ONLY_TOOLS)),
             ({"intent": "action", "actions": []}, True, Decision(Intent.UNCLEAR, clarification=WHICH_ACTION)),
             ({"intent": "action", "actions": ["send_email"]}, False, Decision(Intent.UNCLEAR, clarification=NO_MEETING_YET)),
             ({"intent": "do-anything"}, True, intent_module.unclear(intent_module.DEFAULT_CLARIFICATION)),

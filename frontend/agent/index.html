@@ -29,6 +29,7 @@ body{
 .app-shell{
   width:100%;
   height:100vh;
+  height:100dvh;
   display:flex;
   overflow:hidden;
 }
@@ -41,6 +42,7 @@ body{
   padding:.75rem;
   border-right:1px solid #222;
   flex-shrink:0;
+  min-height:0;
 }
 .sidebar-top{
   display:flex;
@@ -85,6 +87,7 @@ body{
 }
 .history-list{
   flex:1;
+  min-height:0;
   overflow-y:auto;
   padding-right:.1rem;
 }
@@ -141,13 +144,18 @@ body{
 .main-chat{
   flex:1;
   min-width:0;
+  min-height:0;
+  height:100%;
   display:flex;
   justify-content:center;
   background:var(--bg);
 }
 
 /* ── Layout ── */
-.page{width:100%;max-width:820px;height:100vh;display:flex;flex-direction:column;padding:0 1rem;}
+/* Flex items default to min-height:auto, i.e. "never smaller than my content": without
+   min-height:0 a long conversation grows .messages past the viewport, and body{overflow:hidden}
+   clips it, so the end of the chat (and the input) can no longer be reached. */
+.page{width:100%;max-width:820px;height:100%;min-height:0;display:flex;flex-direction:column;padding:0 1rem;}
 
 /* ── Header ── */
 .header{padding:1.25rem 0 .75rem;border-bottom:1px solid var(--border);
@@ -167,7 +175,9 @@ body{
 .s-dot.anim{animation:blink .9s ease infinite;}
 
 /* ── Messages ── */
-.messages{flex:1;overflow-y:auto;padding:1.25rem 0;display:flex;flex-direction:column;gap:.75rem;}
+.messages{flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;
+  padding:1.25rem 0;display:flex;flex-direction:column;gap:.75rem;}
+.messages > *{flex-shrink:0;}
 .messages::-webkit-scrollbar{width:4px;}
 .messages::-webkit-scrollbar-track{background:transparent;}
 .messages::-webkit-scrollbar-thumb{background:var(--border2);border-radius:2px;}
@@ -180,7 +190,7 @@ body{
   font-weight:600;font-family:var(--mono);}
 .avatar.user-av{background:var(--text);color:#fff;}
 .avatar.agent-av{background:var(--green-bg);color:var(--green);border:1px solid var(--green-dim);}
-.msg-body{max-width:88%;display:flex;flex-direction:column;gap:.25rem;}
+.msg-body{max-width:88%;min-width:0;display:flex;flex-direction:column;gap:.25rem;}
 .bubble.user .msg-body{align-items:flex-end;}
 
 .msg-text{background:var(--surface);border:1px solid var(--border);border-radius:12px;
@@ -194,6 +204,27 @@ body{
 .bubble.answer .msg-text{border-color:var(--green-dim);}
 .bubble.clarification .msg-text{border-color:#fcd34d;background:var(--amber-bg);}
 .bubble.note .msg-text{background:transparent;border-style:dashed;color:var(--soft);font-size:.78rem;}
+/* long user messages: collapsed, never truncated */
+.msg-text.collapsed{max-height:14em;overflow:hidden;
+  -webkit-mask-image:linear-gradient(#000 70%,transparent);mask-image:linear-gradient(#000 70%,transparent);}
+.more-btn{align-self:flex-end;font-family:var(--mono);font-size:.6rem;color:var(--soft);
+  background:transparent;border:1px solid var(--border);border-radius:5px;padding:.15rem .5rem;cursor:pointer;}
+.more-btn:hover{border-color:var(--border2);color:var(--text);}
+
+/* ── Rendered Markdown (escaped first, fixed tag set: see chat.js renderMarkdown) ── */
+.md{white-space:normal;}
+.md p{margin:0 0 .55em;}
+.md > :last-child{margin-bottom:0;}
+.md h1,.md h2,.md h3,.md h4,.md h5,.md h6{font-family:var(--sans);font-weight:600;line-height:1.35;margin:.8em 0 .35em;}
+.md > :first-child{margin-top:0;}
+.md h1{font-size:1.08rem;} .md h2{font-size:1rem;} .md h3{font-size:.92rem;}
+.md h4,.md h5,.md h6{font-size:.85rem;}
+.md ul,.md ol{margin:0 0 .55em;padding-left:1.35em;}
+.md li{margin:.1em 0;}
+.md li > ul,.md li > ol{margin:.1em 0 0;}
+.md strong{font-weight:600;}
+.md code{font-family:var(--mono);font-size:.92em;background:var(--bg);border:1px solid var(--border);
+  border-radius:4px;padding:0 .25em;}
 
 /* ── Tool card ── */
 .tool-card{background:var(--surface);border:1px solid var(--border);border-radius:10px;
@@ -203,10 +234,20 @@ body{
 .tool-header:hover{background:var(--bg);}
 .tool-icon{font-size:.85rem;}
 .tool-name{font-family:var(--mono);font-size:.68rem;font-weight:500;color:var(--soft);}
-.tool-status{margin-left:auto;font-family:var(--mono);font-size:.6rem;}
-.tool-status.pending{color:var(--amber);}
-.tool-status.done{color:var(--green);}
-.tool-status.error{color:var(--red);}
+.tool-status{margin-left:auto;font-family:var(--mono);font-size:.6rem;padding:.1rem .45rem;
+  border-radius:20px;white-space:nowrap;}
+.tool-status.running{color:var(--amber);}
+.tool-status.pending{color:var(--amber);}            /* cards saved by older versions */
+.tool-status.awaiting{color:var(--blue);background:var(--blue-bg);}
+.tool-status.done{color:var(--green);background:var(--green-bg);}
+.tool-status.skipped,.tool-status.cancelled{color:var(--soft);background:var(--bg);}
+.tool-status.failed,.tool-status.error{color:var(--red);background:var(--red-bg);}
+.tool-status.unknown{color:var(--amber);background:var(--amber-bg);}
+.tool-reason{padding:0 .8rem .5rem 2.2rem;font-size:.72rem;line-height:1.5;color:var(--soft);
+  word-break:break-word;overflow-wrap:anywhere;}
+.tool-reason:empty{display:none;}
+.tool-chevron{font-size:.6rem;color:var(--muted);transition:transform .15s;}
+.tool-card.open .tool-chevron{transform:rotate(90deg);}
 .tool-body{border-top:1px solid var(--border);padding:.6rem .8rem;display:none;
   flex-direction:column;gap:.35rem;}
 .tool-body.open{display:flex;}
@@ -234,6 +275,7 @@ body{
   letter-spacing:.08em;text-transform:uppercase;}
 .summary-body{padding:1rem .9rem;font-family:var(--mono);font-size:.77rem;
   line-height:1.8;white-space:pre-wrap;word-break:break-word;overflow-wrap:anywhere;}
+.summary-body.md{white-space:normal;}
 .copy-btn{font-family:var(--mono);font-size:.6rem;color:var(--soft);
   background:transparent;border:1px solid var(--border);border-radius:5px;
   padding:.2rem .55rem;cursor:pointer;}
@@ -281,6 +323,10 @@ textarea::placeholder{color:var(--muted);}
   text-transform:uppercase;letter-spacing:.08em;margin-bottom:.2rem;}
 .modal-who{font-size:.88rem;font-weight:500;}
 .email-box{margin:.9rem 1.1rem;background:var(--bg);border:1px solid var(--border);border-radius:9px;}
+.resend-box{display:none;margin:.9rem 1.1rem 0;padding:.6rem .9rem;border:1px solid #e0b252;
+  background:#fff8e6;border-radius:9px;font-size:.75rem;line-height:1.55;}
+.resend-box.show{display:block;}
+.resend-box b{font-weight:600;}
 .email-meta{padding:.6rem .9rem;border-bottom:1px solid var(--border);
   font-family:var(--mono);font-size:.68rem;color:var(--soft);}
 .email-meta b{color:var(--text);}
@@ -398,16 +444,17 @@ textarea::placeholder{color:var(--muted);}
 <div class="backdrop" id="backdrop">
   <div class="modal">
     <div class="modal-head">
-      <div class="modal-tag">Review before sending</div>
+      <div class="modal-tag" id="mTag">Review before sending</div>
       <div class="modal-who" id="mWho"></div>
     </div>
+    <div class="resend-box" id="mResend"></div>
     <div class="email-box">
       <div class="email-meta"><b>To:</b> <span id="mTo"></span> &nbsp;·&nbsp; <b>Subject:</b> <span id="mSubj"></span></div>
       <div class="email-text" id="mBody"></div>
     </div>
     <div class="modal-foot">
       <div class="modal-btns">
-        <button class="btn-send"  onclick="confirm_('Y')">Send</button>
+        <button class="btn-send" id="mSend" onclick="confirm_('Y')">Send</button>
         <button class="btn-revise" onclick="showFb()">Revise</button>
         <button class="btn-cancel-m" onclick="confirm_('C')">Cancel</button>
       </div>
@@ -512,13 +559,24 @@ function updateCurrentConversation() {
   renderHistory();
 }
 
-function loadConversation(id) {
+async function loadConversation(id) {
   if (isRunning) return;
   const conv = conversations.find(c => c.id === id);
   if (!conv) return;
 
   currentConversationId = id;
-  document.getElementById('messages').innerHTML = conv.html || '';
+  // The server's record is the source of truth; the local snapshot is the fallback
+  // (server unreachable, or conversation no longer on the server).
+  let restored = false;
+  try {
+    const res = await fetch(`/conversations/${encodeURIComponent(id)}`);
+    if (res.ok && currentConversationId === id) {
+      renderConversation(await res.json());
+      restored = true;
+    }
+  } catch (_) { /* offline: use the snapshot */ }
+  if (currentConversationId !== id) return;   // another chat was opened meanwhile
+  if (!restored) document.getElementById('messages').innerHTML = conv.html || '';
   document.getElementById('notes').value = conv.notes || '';
   document.getElementById('notes').dispatchEvent(new Event('input'));
   setStatus('idle', false);
@@ -577,28 +635,49 @@ function setStatus(text, running) {
   document.getElementById('pilldot').className = 's-dot' + (running ? ' anim' : '');
 }
 
-/* ── Message helpers ── */
-function addUserMsg(text) {
+/* ── Message helpers ──
+   Content is appended with insertAdjacentHTML (never `innerHTML +=`, which re-parses the
+   whole chat and drops its state). Text from the user or the model is either escaped, or
+   rendered by MeetingChat.renderMarkdown, which escapes it first. */
+const {renderMarkdown, actionView, shouldAutoScroll, isLongMessage} = MeetingChat;
+const uid = prefix => prefix + '_' + Math.random().toString(36).slice(2);
+
+function append(html, {forceScroll = false} = {}) {
   const msgs = document.getElementById('messages');
-  const id = 'um_' + Math.random().toString(36).slice(2);
-  const preview = text.length > 400 ? text.slice(0, 400) + '…' : text;
-  msgs.innerHTML += `
+  const follow = forceScroll || shouldAutoScroll(msgs);   // only follow if the user is near the bottom
+  msgs.insertAdjacentHTML('beforeend', html);
+  if (follow) scrollDown();
+  updateCurrentConversation();
+  return msgs.lastElementChild;
+}
+
+function userMsgHtml(text) {
+  const id = uid('um');
+  const long = isLongMessage(text);
+  return `
     <div class="bubble user" id="${id}">
       <div class="avatar user-av">You</div>
       <div class="msg-body">
-        <div class="msg-text" style="font-family:var(--mono);font-size:.74rem;line-height:1.7;">${escapeHtml(preview)}</div>
+        <div class="msg-text${long ? ' collapsed' : ''}" style="font-family:var(--mono);font-size:.74rem;line-height:1.7;">${escapeHtml(text)}</div>
+        ${long ? `<button class="more-btn" onclick="toggleMore(this)" aria-expanded="false">Show more</button>` : ''}
       </div>
     </div>`;
-  scrollDown();
+}
+
+function addUserMsg(text) {
+  return append(userMsgHtml(text), {forceScroll: true}).id;   // your own message: always show it
+}
+
+function toggleMore(btn) {
+  const textEl = btn.parentElement.querySelector('.msg-text');
+  const collapsed = textEl.classList.toggle('collapsed');
+  btn.textContent = collapsed ? 'Show more' : 'Show less';
+  btn.setAttribute('aria-expanded', String(!collapsed));
   updateCurrentConversation();
-  return id;
 }
 
 function addThinking(text) {
-  const msgs = document.getElementById('messages');
-  msgs.innerHTML += `<div class="thinking"><div class="thinking-spin"></div><span>${escapeHtml(text)}</span></div>`;
-  scrollDown();
-  updateCurrentConversation();
+  append(`<div class="thinking"><div class="thinking-spin"></div><span>${escapeHtml(text)}</span></div>`);
 }
 
 function removeLastThinking() {
@@ -610,112 +689,133 @@ function removeLastThinking() {
 
 const KIND_LABELS = {answer: 'answer', clarification: 'question for you'};
 
-/* variant: undefined (status / error), 'note' (agent progress), 'answer', 'clarification' */
-function addAgentMsg(text, variant) {
-  const msgs = document.getElementById('messages');
+function agentMsgHtml(text, variant) {
   const label = KIND_LABELS[variant] ? `<div class="msg-kind">${KIND_LABELS[variant]}</div>` : '';
-  msgs.innerHTML += `
+  // Answers and clarifications are Markdown; progress notes and errors stay plain text.
+  const body = KIND_LABELS[variant]
+    ? `<div class="msg-text md">${renderMarkdown(text)}</div>`
+    : `<div class="msg-text">${escapeHtml(text)}</div>`;
+  return `
     <div class="bubble ${variant || ''}">
       <div class="avatar agent-av">AI</div>
-      <div class="msg-body">
-        ${label}
-        <div class="msg-text">${escapeHtml(text)}</div>
-      </div>
+      <div class="msg-body">${label}${body}</div>
     </div>`;
-  scrollDown();
-  updateCurrentConversation();
 }
 
-function addToolCard(tool, args, resultObj) {
-  const msgs = document.getElementById('messages');
-  const icon = TOOL_ICONS[tool] || '🔧';
-  const id = 'tc_' + Math.random().toString(36).slice(2);
-  const argsHtml = Object.entries(args || {}).map(([k,v]) => {
-    let display = typeof v === 'object' ? JSON.stringify(v, null, 2) : String(v);
-    return `<div class="tool-row"><span class="tool-key">${escapeHtml(k)}</span><span class="tool-val">${escapeHtml(display)}</span></div>`;
+/* variant: undefined (status / error), 'note' (agent progress), 'answer', 'clarification' */
+function addAgentMsg(text, variant) {
+  append(agentMsgHtml(text, variant));
+}
+
+/* ── Tool cards ──
+   One card per tool call, matched by call_id. Its badge comes from the structured
+   action record (running, awaiting approval, sent / created / deleted / completed,
+   skipped, cancelled, failed, outcome unknown), with the reason when it did not succeed.
+   Arguments and results are already sanitised by the server (secrets redacted). */
+function rowsHtml(obj) {
+  const entries = obj && typeof obj === 'object' && !Array.isArray(obj)
+    ? Object.entries(obj)
+    : [['result', obj]];
+  return entries.map(([k, v]) => {
+    const d = typeof v === 'object' && v !== null ? JSON.stringify(v, null, 2) : String(v);
+    return `<div class="tool-row"><span class="tool-key">${escapeHtml(k)}</span><span class="tool-val">${escapeHtml(d)}</span></div>`;
   }).join('');
+}
 
-  const resultHtml = resultObj
-    ? (() => {
-        const entries = typeof resultObj === 'object' && !Array.isArray(resultObj)
-          ? Object.entries(resultObj)
-          : [['result', JSON.stringify(resultObj, null, 2)]];
-        return '<div class="tool-divider"></div>' +
-          '<div class="tool-result-label">result</div>' +
-          entries.map(([k,v]) => {
-            let d = typeof v === 'object' ? JSON.stringify(v, null, 2) : String(v);
-            return `<div class="tool-row"><span class="tool-key">${escapeHtml(k)}</span><span class="tool-val">${escapeHtml(d)}</span></div>`;
-          }).join('');
-      })()
-    : '';
+function resultHtml(result) {
+  return '<div class="tool-divider"></div><div class="tool-result-label">result</div>' + rowsHtml(result);
+}
 
-  const status = resultObj ? 'done' : 'pending';
-  const statusLabel = resultObj ? '✓ done' : '⟳ running';
-
-  msgs.innerHTML += `
-    <div class="tool-card" id="${id}">
+function toolCardHtml({callId, tool, args, result, action}) {
+  const id = uid('tc');
+  const view = actionView(tool, action, result);
+  const hasResult = result !== undefined && result !== null;
+  return `
+    <div class="tool-card" id="${id}" data-call-id="${escapeHtml(callId || '')}" data-tool="${escapeHtml(tool)}">
       <div class="tool-header" onclick="toggleTool('${id}')">
-        <span class="tool-icon">${icon}</span>
+        <span class="tool-chevron">▶</span>
+        <span class="tool-icon">${TOOL_ICONS[tool] || '🔧'}</span>
         <span class="tool-name">${escapeHtml(tool)}</span>
-        <span class="tool-status ${status}">${statusLabel}</span>
+        <span class="tool-status ${view.state}">${escapeHtml(view.label)}</span>
       </div>
+      <div class="tool-reason">${escapeHtml(view.reason)}</div>
       <div class="tool-body" id="${id}_body">
-        ${argsHtml}
-        ${resultHtml}
+        ${rowsHtml(args || {})}
+        <div class="tool-result">${hasResult ? resultHtml(result) : ''}</div>
       </div>
     </div>`;
-  scrollDown();
+}
+
+function addToolCard(callId, tool, args) {
+  append(toolCardHtml({callId, tool, args}));
+}
+
+function setCardStatus(card, view) {
+  const statusEl = card.querySelector('.tool-status');
+  statusEl.className = 'tool-status ' + view.state;
+  statusEl.textContent = view.label;
+  card.querySelector('.tool-reason').textContent = view.reason;
+}
+
+function findToolCard(callId, tool) {
+  // Latest card first, and an unfinished one before a finished one with the same id.
+  const cards = [...document.querySelectorAll('#messages .tool-card')].reverse();
+  const open = c => c.querySelector('.tool-status.running, .tool-status.awaiting');
+  if (callId) {
+    const byId = cards.filter(c => c.dataset.callId === callId);
+    if (byId.length) return byId.find(open) || byId[0];
+  }
+  return cards.find(c => c.dataset.tool === tool && open(c));
+}
+
+function updateToolCard(msg) {
+  const card = findToolCard(msg.call_id, msg.tool) ||
+               append(toolCardHtml({callId: msg.call_id, tool: msg.tool, args: {}}));
+  setCardStatus(card, actionView(msg.tool, msg.action, msg.result));
+  card.querySelector('.tool-result').innerHTML = resultHtml(msg.result);
   updateCurrentConversation();
 }
 
-function updateToolCard(tool, result) {
-  const msgs = document.getElementById('messages');
-  const cards = msgs.querySelectorAll('.tool-card');
-  for (let i = cards.length - 1; i >= 0; i--) {
-    const nameEl = cards[i].querySelector('.tool-name');
-    const statusEl = cards[i].querySelector('.tool-status');
-    if (nameEl && nameEl.textContent === tool && statusEl.classList.contains('pending')) {
-      statusEl.textContent = '✓ done';
-      statusEl.className = 'tool-status done';
-      const body = cards[i].querySelector('.tool-body');
-      const div = document.createElement('div');
-      div.innerHTML = '<div class="tool-divider"></div><div class="tool-result-label">result</div>';
-      const entries = typeof result === 'object' && !Array.isArray(result)
-        ? Object.entries(result)
-        : [['result', JSON.stringify(result, null, 2)]];
-      entries.forEach(([k,v]) => {
-        let d = typeof v === 'object' ? JSON.stringify(v, null, 2) : String(v);
-        div.innerHTML += `<div class="tool-row"><span class="tool-key">${escapeHtml(k)}</span><span class="tool-val">${escapeHtml(d)}</span></div>`;
-      });
-      body.appendChild(div);
-      break;
-    }
-  }
+/* The email preview is open: its card waits for the user's decision. */
+function markAwaitingApproval(on) {
+  const cards = [...document.querySelectorAll('#messages .tool-card[data-tool="send_email_with_confirmation"]')];
+  const card = cards.reverse().find(c => c.querySelector(on ? '.tool-status.running' : '.tool-status.awaiting'));
+  if (card) setCardStatus(card, on
+    ? {state: 'awaiting', label: 'awaiting approval', reason: ''}
+    : {state: 'running', label: 'running', reason: ''});
   updateCurrentConversation();
 }
 
 function toggleTool(id) {
-  document.getElementById(id+'_body').classList.toggle('open');
+  const card = document.getElementById(id);
+  card.classList.toggle('open');
+  document.getElementById(id + '_body').classList.toggle('open');
   updateCurrentConversation();
 }
 
-function addSummary(text) {
-  const msgs = document.getElementById('messages');
-  const id = 'sum_' + Math.random().toString(36).slice(2);
-  msgs.innerHTML += `
+/* ── Summary card ── */
+const summaryTexts = {};   // raw Markdown of each summary, for "copy"
+
+function summaryHtml(text) {
+  const id = uid('sum');
+  summaryTexts[id] = text;
+  return `
     <div class="summary-card">
       <div class="summary-head">
         <span class="summary-label">📄 meeting summary</span>
         <button class="copy-btn" onclick="copyText('${id}')">copy</button>
       </div>
-      <div class="summary-body" id="${id}">${escapeHtml(text)}</div>
+      <div class="summary-body md" id="${id}">${renderMarkdown(text)}</div>
     </div>`;
-  scrollDown();
-  updateCurrentConversation();
+}
+
+function addSummary(text) {
+  append(summaryHtml(text));
 }
 
 function copyText(id) {
-  navigator.clipboard.writeText(document.getElementById(id).textContent).then(() => {
+  const text = summaryTexts[id] ?? document.getElementById(id).innerText;
+  navigator.clipboard.writeText(text).then(() => {
     document.querySelectorAll('.copy-btn').forEach(b => {
       if (b.getAttribute('onclick') === `copyText('${id}')`) {
         b.textContent = 'copied!';
@@ -730,8 +830,56 @@ function scrollDown() {
   m.scrollTop = m.scrollHeight;
 }
 
+/* Rebuild a chat from the server's record of the conversation (messages, runs and
+   action records), so statuses are the recorded ones and each summary appears once. */
+function renderConversation(conversation) {
+  const html = MeetingChat.conversationTimeline(conversation).map(item => {
+    if (item.type === 'user') return userMsgHtml(item.text);
+    if (item.type === 'summary') return summaryHtml(item.text);
+    if (item.type === 'action') {
+      const a = item.action;
+      return toolCardHtml({callId: a.action_id, tool: a.tool, args: a.args, result: a.result, action: a});
+    }
+    return item.kind === 'error'
+      ? agentMsgHtml('⚠ Error: ' + item.text)
+      : agentMsgHtml(item.text, item.kind in KIND_LABELS ? item.kind : undefined);
+  }).join('');
+  document.getElementById('messages').innerHTML = html;
+}
+
 /* ── Modal ── */
+// The preview being answered: its approval_id, and whether it is a resend
+// (the backend only accepts "send again" for that very preview).
+let pendingApproval = null;
+
+const EMAIL_KIND_LABELS = {initial: 'summary email', reminder: 'reminder', follow_up: 'follow-up',
+                     update: 'update', correction: 'correction', resend: 'resent email'};
+
+function describeResend(resend) {
+  const prev = resend.previous || {};
+  const box = document.getElementById('mResend');
+  box.textContent = '';
+  const title = document.createElement('b');
+  const count = resend.previous_count || 1;
+  title.textContent = `Already emailed about this meeting (${count} email${count > 1 ? 's' : ''}).`;
+  box.appendChild(title);
+  const when = prev.sent_at ? new Date(prev.sent_at).toLocaleString() : 'date not recorded';
+  const parts = [`Last: ${EMAIL_KIND_LABELS[prev.kind] || prev.kind || 'email'}, sent ${when}`];
+  if (prev.subject) parts.push(`subject “${prev.subject}”`);
+  if (prev.to) parts.push(`to ${prev.to}`);
+  box.appendChild(document.createElement('br'));
+  box.appendChild(document.createTextNode(parts.join(' · ') + '.'));
+  box.appendChild(document.createElement('br'));
+  box.appendChild(document.createTextNode(
+    `This ${EMAIL_KIND_LABELS[resend.email_kind] || 'email'} will be sent in addition. Click “Send again” to confirm.`));
+}
+
 function openModal(d) {
+  pendingApproval = {id: d.approval_id || null, resend: Boolean(d.resend)};
+  document.getElementById('mTag').textContent = d.resend ? 'Already sent · confirm sending again' : 'Review before sending';
+  document.getElementById('mSend').textContent = d.resend ? 'Send again' : 'Send';
+  document.getElementById('mResend').className = d.resend ? 'resend-box show' : 'resend-box';
+  if (d.resend) describeResend(d.resend);
   document.getElementById('mWho').textContent = d.name + ' · ' + d.recipient_type;
   document.getElementById('mTo').textContent = d.name;
   document.getElementById('mSubj').textContent = d.subject;
@@ -748,9 +896,13 @@ function showFb() {
 async function confirm_(answer, feedback = '') {
   if (!sessionId) return;
   closeModal();
+  const approval = pendingApproval || {};
+  pendingApproval = null;
+  markAwaitingApproval(false);   // decided: the card shows "running" until the tool result
   await fetch(`/confirm/${sessionId}`, {
     method: 'POST', headers: {'Content-Type':'application/json'},
-    body: JSON.stringify({answer, feedback}),
+    body: JSON.stringify({answer, feedback, approval_id: approval.id,
+                          resend_confirmed: answer === 'Y' && Boolean(approval.resend)}),
   });
 }
 function submitFb() {
@@ -815,18 +967,19 @@ async function sendMessage(notes, accepted) {
 
     } else if (msg.type === 'tool_call') {
       removeLastThinking();
-      addToolCard(msg.tool, msg.args, null);
+      addToolCard(msg.call_id, msg.tool, msg.args);
       setStatus(msg.tool.replace(/_/g,' '), true);
       addThinking('Working…');
 
     } else if (msg.type === 'tool_result') {
       removeLastThinking();
-      updateToolCard(msg.tool, msg.result);
+      updateToolCard(msg);
       addThinking('Working…');
 
     } else if (msg.type === 'confirm_email') {
       removeLastThinking();
       openModal(msg);
+      markAwaitingApproval(true);
       addThinking('Waiting for your confirmation…');
 
     } else if (msg.type === 'result') {

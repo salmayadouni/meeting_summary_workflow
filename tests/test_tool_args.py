@@ -128,7 +128,7 @@ class AgentRejectsInvalidCallsTests(AgentTestCase):
         while not self.session.sse_queue.empty():
             events.append(self.session.sse_queue.get_nowait())
         self.assertNotIn("error", [e["type"] for e in events])
-        self.assertEqual(events[0], {"type": "tool_call", "tool": "delete_calendar_event",
+        self.assertEqual(events[0], {"type": "tool_call", "call_id": "c1", "tool": "delete_calendar_event",
                                      "args": {"_raw": '{"title": "Weekly"'}})
         self.assertEqual(events[1]["result"]["status"], "invalid_arguments")
 

@@ -51,6 +51,7 @@ class Approval:
     decision: str | None = None               # approved | cancelled | None (not decided)
     revisions: int = 0
     feedback: list[str] = field(default_factory=list)
+    resend: bool = False                      # an explicit "send again" approval was required
 
 
 @dataclass

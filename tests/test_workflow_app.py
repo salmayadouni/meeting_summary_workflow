@@ -136,9 +136,11 @@ class WorkflowServerRunTests(OfflineTestCase):
 
             self.assertEqual(events[0]["type"], "session")
             self.assertEqual([e["status"] for e in events[1:7]], ["pending"] * 6)
-            self.assertIn({"type": "confirm_email", "name": "Alice", "recipient_type": "attendee",
-                           "subject": "Meeting Summary — Sprint Review — 2026-05-04",
-                           "body": "Hi Alice, summary."}, events)
+            [preview] = [e for e in events if e.get("type") == "confirm_email"]
+            self.assertTrue(preview.pop("approval_id"))   # each preview is identified (see src.session)
+            self.assertEqual(preview, {"type": "confirm_email", "name": "Alice", "recipient_type": "attendee",
+                                       "subject": "Meeting Summary — Sprint Review — 2026-05-04",
+                                       "body": "Hi Alice, summary."})
             self.assertEqual(events[-1], {"type": "result", "content": "FINAL SUMMARY"})
             self.assertEqual(self.emails_sent(), 1)
             self.assertEqual(self.read_memory()["sent_emails"][0]["name"], "Alice")

@@ -22,7 +22,7 @@ from googleapiclient.discovery import build  # noqa: E402
 
 from src.config import APP_TIMEZONE, CALENDAR_MCP_PORT, MCP_HOST, MCP_PATH  # noqa: E402
 from src.integrations.google_auth import get_google_credentials  # noqa: E402
-from src.services.contacts import load_contacts  # noqa: E402
+from src.services.contacts import load_contacts, resolve_contact  # noqa: E402
 
 # Passing a loopback host here (not later via mcp.settings) also makes FastMCP
 # enable its DNS-rebinding protection: only Host/Origin headers naming
@@ -42,10 +42,18 @@ def _service():
 
 
 def _resolve_emails(names: list, contacts: dict) -> list[dict]:
-    """Convert a list of names into Google Calendar attendee dicts."""
+    """
+    Convert a list of names into Google Calendar attendee dicts. Names are resolved like
+    everywhere else (case- and whitespace-insensitive); a name that is missing or matches
+    several contacts is left out rather than guessed.
+    """
     result, seen = [], set()
     for name in names:
-        email = name if "@" in name else contacts.get(name, "")
+        if "@" in name:
+            email = name
+        else:
+            contact = resolve_contact(name, contacts)
+            email = contact.email if contact.found else ""
         if email and email not in seen:
             result.append({"email": email.strip()})
             seen.add(email)
