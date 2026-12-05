@@ -138,7 +138,6 @@ Return only the email body.
         memory: dict,
         meeting_date: str,
         meeting_title: str = "",
-        extracted_data: dict | None = None,
         session_id: str | None = None,
     ) -> tuple[str, dict]:
         name = email_data.get("recipient_name") or ""
@@ -146,10 +145,7 @@ Return only the email body.
         recipient_type = email_data.get("recipient_type") or "attendee"
         address = contacts.get(name)
 
-        # KNOWN BUG (kept as-is in the refactor, see README "Known issues"):
-        # MemoryTool.email_already_sent / record_sent_email do not accept
-        # `current_data`, so this raises TypeError for the first email.
-        if memory_tool.email_already_sent(memory, name, meeting_title, meeting_date, current_data=extracted_data):
+        if memory_tool.email_already_sent(memory, name, meeting_title, meeting_date):
             return "skipped", {
                 "name": name,
                 "status": "already_sent",
@@ -174,7 +170,7 @@ Return only the email body.
             )
 
             if result.get("status") == "sent":
-                memory_tool.record_sent_email(memory, name, meeting_title, meeting_date, current_data=extracted_data)
+                memory_tool.record_sent_email(memory, name, meeting_title, meeting_date)
                 save_memory(memory)
 
                 return "sent", result
@@ -261,7 +257,6 @@ Return only the email body.
                 memory,
                 meeting_date,
                 meeting_title,
-                extracted_data=extracted_data,
                 session_id=session_id,
             )
 

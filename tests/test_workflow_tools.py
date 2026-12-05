@@ -168,14 +168,44 @@ class EmailSenderToolTests(OfflineTestCase):
         self.assertEqual(result, {"name": "Alice", "email": "alice@example.com", "status": "cancelled_by_user"})
         self.mcp.assert_not_awaited()
 
-    @unittest.expectedFailure
-    async def test_known_bug_process_email_passes_unsupported_argument(self):
-        """KNOWN BUG (documented, not fixed in the refactor): MemoryTool.email_already_sent
-        does not accept `current_data`, so the CLI workflow crashes before the first email."""
-        tool, memory_tool = EmailSenderTool(name="s"), MemoryTool(name="m")
-        await tool.process_email(self.contacts, "Subj", {"recipient_name": "Alice", "body": "Hi"},
-                                 memory_tool, empty_memory(), "2026-05-04", "Sprint Review",
-                                 extracted_data={})
+    async def run_sender_node(self, *answers) -> dict:
+        """Run the EmailSenderNode as the pipeline does, answering each preview in turn."""
+        self.temp_path.write_text(json.dumps({"extracted_data": EXTRACTED}), encoding="utf-8")
+        session = UISession(session_id="conv")
+        sessions["conv"] = session
+        self.addCleanup(sessions.pop, "conv", None)
+
+        composed = {"subject": "Meeting Summary", "emails": [
+            {"recipient_name": "Alice", "recipient_type": "attendee", "body": "Hi Alice"},
+        ]}
+        task = asyncio.create_task(invoke_tool(EmailSenderTool(name="EmailSenderTool"), composed))
+        for answer in answers:
+            preview = asyncio.ensure_future(session.sse_queue.get())
+            done, _ = await asyncio.wait({preview, task}, timeout=1, return_when=asyncio.FIRST_COMPLETED)
+            if task in done:  # the node finished or crashed before asking: surface its exception
+                preview.cancel()
+                await task
+            await asyncio.sleep(0)
+            session.confirm_future.set_result({"answer": answer, "feedback": ""})
+        return (await asyncio.wait_for(task, timeout=1))["email_result"]
+
+    async def test_regression_sender_node_sends_and_records_email(self):
+        """Regression: process_email used to pass an unsupported `current_data` argument (TypeError)."""
+        result = await self.run_sender_node("Y")
+
+        self.assertEqual([r["name"] for r in result["sent"]], ["Alice"])
+        self.assertEqual(result["failed"], [])
+        self.assertEqual(self.read_memory()["sent_emails"],
+                         [{"name": "Alice", "meeting_title": "Sprint Review", "meeting_date": "2026-05-04"}])
+
+    async def test_regression_second_run_skips_already_emailed_person(self):
+        await self.run_sender_node("Y")
+        self.mcp.reset_mock()
+
+        result = await self.run_sender_node()  # no preview expected
+
+        self.assertEqual(result["skipped"], [{"name": "Alice", "status": "already_sent"}])
+        self.mcp.assert_not_awaited()
 
 
 if __name__ == "__main__":
