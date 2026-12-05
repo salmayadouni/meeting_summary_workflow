@@ -204,6 +204,13 @@ stops before calling anything else: the browser receives an `error` event (`"cod
 then `done`, the session is closed, and actions already completed (emails sent, events created) stay
 done and recorded. The SSE stream now always ends with `done`, including after an error or a timeout.
 
+**Message input (agent UI).** The submit lifecycle lives in `frontend/agent/chat.js` (no DOM, so it is
+unit-tested with Node): empty or whitespace-only input is ignored; the input is cleared as soon as a
+message is submitted and the message appears in the history as a user bubble; only one run at a time
+(a second submit, e.g. a double click, is refused) while the next message can already be typed; if the
+server never accepted the message (network or HTTP error) the bubble is removed and the text is put
+back, unless something new was typed meanwhile.
+
 **Session lifecycle.** The stream waits at most 120 s for each agent event, and that includes the
 user's review of an email. When the stream ends early (timeout, or the browser tab is closed), the
 agent task and any pending confirmation are cancelled and the session is removed, so nothing keeps
@@ -387,6 +394,7 @@ Every automated test is **offline**. A dummy API key is forced, data files are r
 | Mocked integration tests | `test_agent.py`, `test_api.py`, `test_workflow_tools.py`, `test_workflow_app.py` | agent loop and tool dispatch, both FastAPI servers and their UIs, SSE streams, session cleanup, the full Graphite pipeline, memory files | OpenAI clients, `call_mcp` |
 | MCP server tests | `test_calendar_server.py`, `test_gmail_server.py` | MCP tool code, MIME building, event-loop responsiveness | Google client (with simulated latency) |
 | Local protocol integration | `test_mcp_transport.py` | MCP client ↔ Calendar MCP server over streamable HTTP on localhost | Google client |
+| Frontend logic | `test_frontend.py` → `tests/frontend/*.test.js` (Node's built-in runner, no npm) | chat input lifecycle and SSE parsing (`frontend/agent/chat.js`); inline scripts of both pages parse | browser DOM (skipped if Node is absent) |
 | **Real external API tests** | **none automated** | OpenAI, Gmail, Google Calendar, OAuth | n/a |
 
 Tests named `test_regression_*` reproduce a bug that has since been fixed.

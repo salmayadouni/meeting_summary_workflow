@@ -413,6 +413,7 @@ textarea::placeholder{color:var(--muted);}
   </div>
 </div>
 
+<script src="/static/chat.js"></script>
 <script>
 const SAMPLE=`Meeting: Atlas Release Planning \u2014 March 3, 2026
 Attendees: Robin (product), Casey (engineering), Jordan (design)
@@ -429,9 +430,7 @@ We also decided to cancel Friday's demo, since the staging environment is being 
 Next meeting: March 10 at 10:00 on Zoom.`;
 
 const TOOL_ICONS = {
-  check_email_sent:'🧠',
   send_email_with_confirmation:'✉️',
-  record_email_sent:'📝',
   create_calendar_event:'📅',
   delete_calendar_event:'🗑️',
   format_summary:'📄',
@@ -571,9 +570,10 @@ function setStatus(text, running) {
 /* ── Message helpers ── */
 function addUserMsg(text) {
   const msgs = document.getElementById('messages');
+  const id = 'um_' + Math.random().toString(36).slice(2);
   const preview = text.length > 400 ? text.slice(0, 400) + '…' : text;
   msgs.innerHTML += `
-    <div class="bubble user">
+    <div class="bubble user" id="${id}">
       <div class="avatar user-av">You</div>
       <div class="msg-body">
         <div class="msg-text" style="font-family:var(--mono);font-size:.74rem;line-height:1.7;">${escapeHtml(preview)}</div>
@@ -581,6 +581,7 @@ function addUserMsg(text) {
     </div>`;
   scrollDown();
   updateCurrentConversation();
+  return id;
 }
 
 function addThinking(text) {
@@ -747,94 +748,121 @@ document.getElementById('backdrop').addEventListener('click', e => {
 });
 
 /* ── Run ── */
-async function run() {
-  const notes = notesEl.value.trim();
-  if (!notes || isRunning) return;
+const composer = new MeetingChat.Composer(notesEl);
 
-  isRunning = true;
-  sessionId = null;
+function setBusy(busy) {
+  isRunning = busy;
   const btn = document.getElementById('runBtn');
-  btn.disabled = true;
-  btn.innerHTML = '<div style="width:9px;height:9px;border:1.5px solid rgba(255,255,255,.3);border-top-color:#fff;border-radius:50%;animation:spin .6s linear infinite"></div> Running';
+  btn.disabled = busy;
+  btn.innerHTML = busy
+    ? '<div style="width:9px;height:9px;border:1.5px solid rgba(255,255,255,.3);border-top-color:#fff;border-radius:50%;animation:spin .6s linear infinite"></div> Running'
+    : '<svg width="9" height="9" viewBox="0 0 9 9" fill="currentColor"><polygon points="0,0 9,4.5 0,9"/></svg> Run';
+}
 
+/* Submit the input: empty text is ignored, one run at a time, input cleared at once
+   and restored if the server never accepted the message (see chat.js). */
+async function run() {
+  if (isRunning) return;
+  const outcome = await composer.submit(sendMessage);
+  if (outcome.status === 'empty') notesEl.focus();
+  if (outcome.status === 'rejected') {
+    // Not accepted: drop its bubble (the text is back in the input) and say why.
+    document.getElementById(lastUserMsgId)?.remove();
+    removeLastThinking();
+    addAgentMsg('⚠ Message not sent: ' + outcome.error.message + ' Your text is back in the input.');
+    setStatus('error', false);
+  }
+  notesEl.dispatchEvent(new Event('input'));   // refresh the char count / saved draft
+  updateCurrentConversation();
+}
+
+let lastUserMsgId = null;
+
+async function sendMessage(notes, accepted) {
+  setBusy(true);
+  sessionId = null;
   if (!currentConversationId) {
     createConversation(notes);
   }
 
-  addUserMsg(notes);
+  lastUserMsgId = addUserMsg(notes);
   setStatus('running…', true);
   addThinking('Agent thinking…');
   let failed = false;
+  let wasAccepted = false;
+
+  const handle = msg => {
+    if (msg.type === 'session') {
+      sessionId = msg.session_id;
+
+    } else if (msg.type === 'agent_thinking') {
+      removeLastThinking();
+      addAgentMsg(msg.content);
+      addThinking('Working…');
+
+    } else if (msg.type === 'tool_call') {
+      removeLastThinking();
+      addToolCard(msg.tool, msg.args, null);
+      setStatus(msg.tool.replace(/_/g,' '), true);
+      addThinking('Working…');
+
+    } else if (msg.type === 'tool_result') {
+      removeLastThinking();
+      updateToolCard(msg.tool, msg.result);
+      addThinking('Working…');
+
+    } else if (msg.type === 'confirm_email') {
+      removeLastThinking();
+      openModal(msg);
+      addThinking('Waiting for your confirmation…');
+
+    } else if (msg.type === 'result') {
+      removeLastThinking();
+      addSummary(msg.content);
+
+    } else if (msg.type === 'error') {
+      removeLastThinking();
+      addAgentMsg('⚠ Error: ' + msg.content);
+      setStatus('error', false);
+      failed = true;
+
+    } else if (msg.type === 'done') {
+      removeLastThinking();
+      setStatus(failed ? 'error' : 'done', false);  // "done" follows "error" on failures
+    }
+  };
 
   try {
     const res = await fetch('/run', {
       method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({meeting_notes: notes}),
     });
-    if (!res.ok) { const e = await res.json(); throw new Error(e.detail); }
+    if (!res.ok) {
+      const e = await res.json().catch(() => ({}));
+      throw new Error(e.detail || `HTTP ${res.status}`);
+    }
+    accepted();
+    wasAccepted = true;
 
     const reader = res.body.getReader();
     const dec = new TextDecoder();
-    let buf = '';
-
+    const push = MeetingChat.createSSEParser(handle);
     while (true) {
       const {done, value} = await reader.read();
       if (done) break;
-      buf += dec.decode(value, {stream:true});
-      const lines = buf.split('\n'); buf = lines.pop();
-      for (const line of lines) {
-        if (!line.startsWith('data: ')) continue;
-        const raw = line.slice(6).trim(); if (!raw) continue;
-        let msg; try { msg = JSON.parse(raw); } catch { continue; }
-
-        if (msg.type === 'session') {
-          sessionId = msg.session_id;
-
-        } else if (msg.type === 'agent_thinking') {
-          removeLastThinking();
-          addAgentMsg(msg.content);
-          addThinking('Working…');
-
-        } else if (msg.type === 'tool_call') {
-          removeLastThinking();
-          addToolCard(msg.tool, msg.args, null);
-          setStatus(msg.tool.replace(/_/g,' '), true);
-          addThinking('Working…');
-
-        } else if (msg.type === 'tool_result') {
-          removeLastThinking();
-          updateToolCard(msg.tool, msg.result);
-          addThinking('Working…');
-
-        } else if (msg.type === 'confirm_email') {
-          removeLastThinking();
-          openModal(msg);
-          addThinking('Waiting for your confirmation…');
-
-        } else if (msg.type === 'result') {
-          removeLastThinking();
-          addSummary(msg.content);
-
-        } else if (msg.type === 'error') {
-          removeLastThinking();
-          addAgentMsg('⚠ Error: ' + msg.content);
-          setStatus('error', false);
-          failed = true;
-
-        } else if (msg.type === 'done') {
-          removeLastThinking();
-          setStatus(failed ? 'error' : 'done', false);  // "done" follows "error" on failures
-        }
-      }
+      push(dec.decode(value, {stream:true}));
     }
   } catch(e) {
-    removeLastThinking();
-    addAgentMsg('⚠ ' + e.message);
-    setStatus('error', false);
+    if (wasAccepted) {
+      // Accepted, then the connection broke: the message stays in the history.
+      removeLastThinking();
+      addAgentMsg('⚠ ' + e.message);
+      setStatus('error', false);
+    }
+    throw e;
   } finally {
-    isRunning = false;
-    btn.disabled = false;
-    btn.innerHTML = '<svg width="9" height="9" viewBox="0 0 9 9" fill="currentColor"><polygon points="0,0 9,4.5 0,9"/></svg> Run';
+    closeModal();
+    setBusy(false);
     updateCurrentConversation();
   }
 }
