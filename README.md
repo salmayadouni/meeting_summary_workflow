@@ -97,7 +97,7 @@ flowchart TD
     F --> OUT([summary: terminal or web UI])
 ```
 
-`CalendarNode` also writes `temp_pipeline_data.json`, which `EmailSenderNode` reads to get the extracted data (title, date) that is no longer in its input message.
+**All run data travels in the messages.** `CalendarNode` publishes `{extracted_data, calendar_result, next_meeting_link}`; `EmailComposerNode` publishes its emails *plus* that same context; `EmailSenderNode` reads the meeting title and date from its own input. Two runs therefore never share intermediate data. (They used to go through a global `temp_pipeline_data.json`, which the last `CalendarNode` to run overwrote, so a concurrent run could record or summarise the wrong meeting. That file is no longer read or written; an old copy at the project root can be deleted.)
 
 In the web version, the run's `conversation_id` is the UI session id, so `EmailSenderNode` sends its previews to that browser tab instead of the terminal. Unlike the agent server, there is no per-event timeout: the user can take as long as needed to review an email. Closing the tab cancels the run.
 
@@ -417,7 +417,7 @@ Next meeting: March 10 at 10:00 on Zoom.
 
 This is a prototype for a single user running locally, not a production service.
 
-- **Local JSON files** for memory and contacts. Writes are read-modify-write without locking, and the workflow's hand-off file `temp_pipeline_data.json` is global, so concurrent runs can interfere with each other.
+- **Local JSON files** for memory and contacts. Writes re-read the file and replace it atomically, which is safe between runs in one process (one event loop) but not between *processes* (e.g. the CLI and a web server writing at the same moment).
 - **People are identified by name only.** Two people with the same name are treated as one, and a name must match `contacts.json` exactly.
 - **Hard-coded context:** events last one hour, and the team name "Binome" appears in prompts and email signatures. (The date and timezone are no longer hard-coded: see [Dates and timezone](#dates-and-timezone).) Whether the model resolves relative deadlines correctly from the reference dates it is given is not tested automatically: that would need the real model.
 - **In-memory sessions:** UI sessions live in a process-local dict, so only a single Uvicorn worker is supported.
@@ -434,7 +434,6 @@ This is a prototype for a single user running locally, not a production service.
   panel does not show real per-node progress. As in the original server, that output is reported under
   the first node ("ExtractorNode", "Summary ready · N lines"), and all nodes switch to done when the
   summary arrives.
-- **Concurrent pipeline runs** (two tabs on the pipeline UI) share `temp_pipeline_data.json` and can interfere with each other.
 
 - **Email idempotency is best effort, not exactly-once.** Gmail's send API has no idempotency key, so
   after a lost connection the app cannot know whether the email left; it then records `unknown` and
@@ -450,6 +449,6 @@ This is a prototype for a single user running locally, not a production service.
 ### Possible improvements
 
 - Identify people by email or ID instead of name, and use one duplicate rule in both architectures.
-- Replace the JSON files with SQLite and pass the workflow's data between nodes instead of through a temp file.
+- Replace the JSON files with SQLite (multi-process safety, queries over history).
 - Give email review its own (longer) timeout, separate from the 120 s agent-event timeout.
 - Evaluate prompt quality with a small labelled set of meeting notes.

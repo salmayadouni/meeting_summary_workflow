@@ -30,11 +30,8 @@ class EmailComposerTool(Tool):
     def openai_client(self) -> openai.OpenAI:
         return openai.OpenAI(api_key=OPENAI_API_KEY)
 
-    def parse_pipeline_data(self, input_data: Messages) -> tuple[dict, str | None]:
-        """
-        Parse extracted_data and next_meeting_link directly from the message
-        passed by CalendarNode — avoids reading stale data from TEMP_FILE.
-        """
+    def read_input(self, input_data: Messages) -> dict:
+        """The JSON object published by CalendarNode ({} if it cannot be read)."""
         try:
             raw = input_data[0].content.strip()
             if raw.startswith("```"):
@@ -43,8 +40,12 @@ class EmailComposerTool(Tool):
                     raw = raw[4:]
             data = json.loads(raw)
         except (json.JSONDecodeError, IndexError):
-            return {}, None
+            return {}
+        return data if isinstance(data, dict) else {}
 
+    def parse_pipeline_data(self, input_data: Messages) -> tuple[dict, str | None]:
+        """Parse extracted_data and next_meeting_link from the message passed by CalendarNode."""
+        data = self.read_input(input_data)
         extracted_data = data.get("extracted_data") or {}
         if isinstance(extracted_data, str):
             try:
@@ -242,11 +243,19 @@ End with: Best regards, Binome
     ) -> AsyncGenerator[Messages, None]:
 
         extracted_data, next_meeting_link = self.parse_pipeline_data(input_data)
+        # Forwarded unchanged so EmailSenderNode gets the run's data from its own
+        # input message (it used to read a shared temp file instead).
+        context = {
+            "extracted_data":    extracted_data,
+            "calendar_result":   self.read_input(input_data).get("calendar_result") or {},
+            "next_meeting_link": next_meeting_link,
+        }
 
         if not extracted_data:
             response = {
                 "subject": self.default_subject,
                 "emails": [],
+                **context,
             }
 
             yield [Message(role="assistant", content=json.dumps(response))]
@@ -276,6 +285,7 @@ End with: Best regards, Binome
         response = {
             "subject": self.email_subject(extracted_data),
             "emails": emails,
+            **context,
         }
 
         yield [Message(role="assistant", content=json.dumps(response))]

@@ -12,7 +12,6 @@ from grafi.common.models.message import Message, Messages
 from grafi.tools.tool import Tool
 from openinference.semconv.trace import OpenInferenceSpanKindValues
 
-from src import config
 from src.services import calendar_service
 from src.services.deduplication import normalise
 
@@ -150,7 +149,5 @@ class GoogleCalendarTool(Tool):
             "next_meeting_link": next_meeting_link,
         }
 
-        with open(config.TEMP_FILE, "w", encoding="utf-8") as f:
-            json.dump(pipeline_data, f, ensure_ascii=False, indent=2)
-
+        # Everything later nodes need travels in the message itself (no shared file).
         yield [Message(role="assistant", content=json.dumps(pipeline_data))]

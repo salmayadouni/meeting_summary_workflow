@@ -6,7 +6,6 @@ recording sent emails in memory to avoid duplicates.
 
 import json
 import logging
-import os
 from typing import AsyncGenerator
 
 import openai
@@ -16,7 +15,6 @@ from grafi.common.models.invoke_context import InvokeContext
 from grafi.common.models.message import Message, Messages
 from grafi.tools.tool import Tool
 
-from src import config
 from src.config import OPENAI_API_KEY
 from src.services import email_service
 from src.services.contacts import load_contacts
@@ -37,23 +35,24 @@ class EmailSenderTool(Tool):
     def openai_client(self) -> openai.OpenAI:
         return openai.OpenAI(api_key=OPENAI_API_KEY)
 
-    def load_pipeline_data(self) -> dict:
-        """Read the extracted data and calendar results saved by the calendar node."""
-        if not os.path.exists(config.TEMP_FILE):
-            return {}
-
-        with open(config.TEMP_FILE, "r", encoding="utf-8") as file:
-            data = json.load(file)
-
-        extracted_data = data.get("extracted_data")
-
+    def pipeline_context(self, data: dict) -> dict:
+        """
+        The run's extracted data and calendar results, forwarded by EmailComposerNode
+        in this node's input message. (They used to be read from a shared temp file,
+        so two concurrent runs could read each other's data.)
+        """
+        extracted_data = data.get("extracted_data") or {}
         if isinstance(extracted_data, str):
             try:
-                data["extracted_data"] = json.loads(extracted_data)
+                extracted_data = json.loads(extracted_data)
             except json.JSONDecodeError:
-                data["extracted_data"] = {}
+                extracted_data = {}
 
-        return data
+        return {
+            "extracted_data":    extracted_data if isinstance(extracted_data, dict) else {},
+            "calendar_result":   data.get("calendar_result") or {},
+            "next_meeting_link": data.get("next_meeting_link"),
+        }
 
     def parse_input(self, input_data: Messages) -> dict:
         raw = input_data[0].content.strip()
@@ -231,7 +230,7 @@ Return only the email body.
             yield [Message(role="assistant", content=json.dumps(response))]
             return
 
-        pipeline_data = self.load_pipeline_data()
+        pipeline_data = self.pipeline_context(data)
         extracted_data = pipeline_data.get("extracted_data") or {}
         meeting_date  = extracted_data.get("meeting_date")  or ""
         meeting_title = extracted_data.get("meeting_title") or ""

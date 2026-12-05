@@ -3,7 +3,7 @@ Shared test utilities.
 
 Every test that touches the filesystem, MCP servers or OpenAI goes through
 `OfflineTestCase`, which:
-  - redirects memory / contacts / temp files to a throw-away directory,
+  - redirects the memory and contacts files to a throw-away directory,
   - replaces the MCP client with an AsyncMock (no real email or calendar call),
 so the suite can never modify personal data or contact Google services.
 """
@@ -25,7 +25,6 @@ logging.disable(logging.CRITICAL)  # expected-error tests would otherwise print 
 PATH_TARGETS = {
     "memory":   "src.config.MEMORY_FILE",
     "contacts": "src.config.CONTACTS_FILE",
-    "temp":     "src.config.TEMP_FILE",
 }
 MCP_TARGET = "src.integrations.mcp_client.call_mcp"
 
@@ -43,10 +42,9 @@ class OfflineTestCase(unittest.IsolatedAsyncioTestCase):
 
         self.memory_path   = self.tmp_dir / "company_memory.json"
         self.contacts_path = self.tmp_dir / "contacts.json"
-        self.temp_path     = self.tmp_dir / "temp_pipeline_data.json"
         self.contacts_path.write_text(json.dumps(self.contacts), encoding="utf-8")
 
-        paths = {"memory": self.memory_path, "contacts": self.contacts_path, "temp": self.temp_path}
+        paths = {"memory": self.memory_path, "contacts": self.contacts_path}
         for key, target in PATH_TARGETS.items():
             self._start(patch(target, str(paths[key])))
 

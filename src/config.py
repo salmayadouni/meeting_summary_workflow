@@ -18,7 +18,6 @@ load_dotenv(PROJECT_ROOT / ".env")
 # ── Local data files ─────────────────────────────────────────
 MEMORY_FILE      = str(PROJECT_ROOT / "company_memory.json")       # persistent memory (both architectures)
 CONTACTS_FILE    = str(PROJECT_ROOT / "contacts.json")             # {"Name": "email@domain"}
-TEMP_FILE        = str(PROJECT_ROOT / "temp_pipeline_data.json")   # hand-off between workflow nodes
 CREDENTIALS_FILE = str(PROJECT_ROOT / "credentials.json")          # Google OAuth client secret
 TOKEN_FILE       = str(PROJECT_ROOT / "token.json")                # cached Google OAuth token
 

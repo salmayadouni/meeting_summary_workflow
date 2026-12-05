@@ -8,6 +8,8 @@ need a real OpenAI call. MCP calls are mocked.
 import asyncio
 import json
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from grafi.common.models.invoke_context import InvokeContext
 from grafi.common.models.message import Message
@@ -21,6 +23,16 @@ from src.session import UISession, sessions
 
 from tests.helpers import OfflineTestCase
 
+class FakeComposerOpenAI:
+    """Synchronous OpenAI client stand-in for EmailComposerTool."""
+
+    def __init__(self, **_):
+        self.chat = self.completions = self
+
+    def create(self, **_):
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="Hi, summary."))])
+
+
 CALENDAR_URL = "http://127.0.0.1:8082/mcp"
 GMAIL_URL    = "http://127.0.0.1:8083/mcp"
 
@@ -29,9 +41,9 @@ def invoke_context(conversation_id: str = "conv") -> InvokeContext:
     return InvokeContext(conversation_id=conversation_id, invoke_id="i", assistant_request_id="a", user_id="u")
 
 
-async def invoke_tool(tool, payload) -> dict:
+async def invoke_tool(tool, payload, conversation_id: str = "conv") -> dict:
     content = payload if isinstance(payload, str) else json.dumps(payload)
-    outputs = [m async for m in tool.invoke(invoke_context(), [Message(role="user", content=content)])]
+    outputs = [m async for m in tool.invoke(invoke_context(conversation_id), [Message(role="user", content=content)])]
     return json.loads(outputs[-1][0].content)
 
 
@@ -99,7 +111,9 @@ class CalendarToolTests(OfflineTestCase):
 
         self.assertEqual(output["next_meeting_link"], "https://meet.example/x")
         self.assertEqual(output["calendar_result"]["deleted_events"], [{"title": "Weekly Check-in", "status": "deleted"}])
-        self.assertEqual(json.loads(self.temp_path.read_text())["next_meeting_link"], "https://meet.example/x")
+        self.assertEqual(output["extracted_data"]["meeting_title"], "Sprint Review")
+        # Regression: the node also wrote temp_pipeline_data.json, shared by all runs.
+        self.assertEqual([p.name for p in self.tmp_dir.iterdir()], ["contacts.json"])
 
     async def test_mcp_failure_is_reported_per_event(self):
         self.mcp.side_effect = RuntimeError("server down")
@@ -168,17 +182,18 @@ class EmailSenderToolTests(OfflineTestCase):
         self.assertEqual(result, {"name": "Alice", "email": "alice@example.com", "status": "cancelled_by_user"})
         self.mcp.assert_not_awaited()
 
-    async def run_sender_node(self, *answers, during_review=lambda: None) -> dict:
+    async def run_sender_node(self, *answers, during_review=lambda: None, extracted=EXTRACTED,
+                              conversation_id="conv") -> dict:
         """Run the EmailSenderNode as the pipeline does, answering each preview in turn."""
-        self.temp_path.write_text(json.dumps({"extracted_data": EXTRACTED}), encoding="utf-8")
-        session = UISession(session_id="conv")
-        sessions["conv"] = session
-        self.addCleanup(sessions.pop, "conv", None)
+        session = UISession(session_id=conversation_id)
+        sessions[conversation_id] = session
+        self.addCleanup(sessions.pop, conversation_id, None)
 
+        # What EmailComposerNode publishes: the emails plus the run's context.
         composed = {"subject": "Meeting Summary", "emails": [
             {"recipient_name": "Alice", "recipient_type": "attendee", "body": "Hi Alice"},
-        ]}
-        task = asyncio.create_task(invoke_tool(EmailSenderTool(name="EmailSenderTool"), composed))
+        ], "extracted_data": extracted, "calendar_result": {"created_events": []}, "next_meeting_link": None}
+        task = asyncio.create_task(invoke_tool(EmailSenderTool(name="EmailSenderTool"), composed, conversation_id))
         for answer in answers:
             preview = asyncio.ensure_future(session.sse_queue.get())
             done, _ = await asyncio.wait({preview, task}, timeout=1, return_when=asyncio.FIRST_COMPLETED)
@@ -219,6 +234,32 @@ class EmailSenderToolTests(OfflineTestCase):
         memory = self.read_memory()
         self.assertEqual(memory["created_calendar_events"], [{"title": "Team Sync"}])
         self.assertEqual([e["name"] for e in memory["sent_emails"]], ["Bob", "Alice"])
+
+    async def test_regression_concurrent_runs_keep_their_own_meeting_data(self):
+        """Regression: EmailSenderNode read the meeting title/date from temp_pipeline_data.json,
+        which the last CalendarNode to run had overwritten: run A could record run B's meeting."""
+        sprint = dict(EXTRACTED, meeting_title="Sprint Review", meeting_date="2026-05-04")
+        retro = dict(EXTRACTED, meeting_title="Retro", meeting_date="2026-05-05")
+
+        results = await asyncio.gather(
+            self.run_sender_node("Y", extracted=sprint, conversation_id="run-a"),
+            self.run_sender_node("Y", extracted=retro, conversation_id="run-b"),
+        )
+
+        self.assertEqual([r["sent"][0]["name"] for r in results], ["Alice", "Alice"])
+        recorded = {(e["meeting_title"], e["meeting_date"]) for e in self.read_memory()["sent_emails"]}
+        self.assertEqual(recorded, {("Sprint Review", "2026-05-04"), ("Retro", "2026-05-05")})
+
+    async def test_context_flows_from_calendar_to_composer_to_sender_output(self):
+        calendar_output = {"extracted_data": EXTRACTED, "next_meeting_link": "https://meet.example/x",
+                           "calendar_result": {"created_events": [{"title": "Team Sync"}]}}
+        with patch("openai.OpenAI", FakeComposerOpenAI):
+            composed = await invoke_tool(EmailComposerTool(name="EmailComposerTool"), calendar_output)
+        self.assertEqual({k: composed[k] for k in calendar_output}, calendar_output)
+
+        sent = await invoke_tool(EmailSenderTool(name="EmailSenderTool"), dict(composed, emails=[]))
+        self.assertEqual(sent["calendar_result"], calendar_output["calendar_result"])
+        self.assertEqual(sent["next_meeting_link"], "https://meet.example/x")
 
 
 if __name__ == "__main__":
