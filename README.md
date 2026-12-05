@@ -17,7 +17,7 @@ services, memory and MCP integrations.
 - **Personalised emails**: each person gets their own tasks; absent people get a "here's what you missed" version.
 - **Human in the loop**: every email is previewed. You can **Send**, **Revise** (give feedback and the LLM rewrites it) or **Cancel**.
 - **Google Calendar**: creates events and invites people. A Google Meet link is generated when the location is online ("Zoom", "Meet", "online"). Cancelled events are deleted by exact title.
-- **Calendar invite attachment** (agent): emails carry an `.ics` file for the next meeting.
+- **Calendar invite attachment** (agent): emails carry an `.ics` file for the next meeting, built from the meeting the LLM passes or, failing that, the event created earlier in the same run.
 - **Persistent memory** (`company_memory.json`): avoids creating the same event twice and emailing the same person twice about the same meeting.
 - **Real-time web UI** (agent): progress, tool calls and email previews streamed with Server-Sent Events.
 - **MCP integration**: Gmail and Google Calendar are reached through two small MCP servers rather than called directly.
@@ -91,9 +91,9 @@ GPT-4o gets the raw notes, a system prompt and six tools, and decides which tool
 
 | Tool | What it does |
 |---|---|
-| `check_email_sent` | Fuzzy duplicate check against emails already recorded in memory |
+| `check_email_sent` | Duplicate check: same person, same date, similar title (see below) |
 | `send_email_with_confirmation` | Preview in the browser → Send / Revise / Cancel → Gmail (with `.ics` invite) |
-| `record_email_sent` | Store a fingerprint of the meeting for that person |
+| `record_email_sent` | Record the email (person, meeting title and date, plus a snapshot for context) |
 | `create_calendar_event` / `delete_calendar_event` | Google Calendar through MCP |
 | `format_summary` | Final summary shown in the UI |
 
@@ -126,6 +126,24 @@ sequenceDiagram
     G-->>B: SSE result, done
 ```
 
+**Duplicate detection.** A meeting's fingerprint is `(ISO date, normalised title)`, for example
+`("2026-05-04", "binome team meeting")`. It is computed the same way when checking and when
+recording, directly from the `meeting_title` and `meeting_date` stored for each email. Dates written as
+`2026-05-04`, `May 4, 2026` or `May 4th 2026` are equivalent. An email counts as already sent when
+the person matches, the dates match (if both are known) and the titles are at least 75 % similar
+(`difflib`), which tolerates the LLM wording the title slightly differently. Attendees, decisions and
+tasks are deliberately not part of the fingerprint because they are phrased differently on every run.
+
+**Calendar invite.** The `.ics` is built from the `next_meeting_*` arguments. If the LLM omits the title
+or date, the agent uses the last event *it created in the same run*, never an older event from memory.
+Missing time and location default to 09:00 and TBD. With nothing reliable to attach, the email is sent
+without an invite.
+
+**Session lifecycle.** The stream waits at most 120 s for each agent event, and that includes the
+user's review of an email. When the stream ends early (timeout, or the browser tab is closed), the
+agent task and any pending confirmation are cancelled and the session is removed, so nothing keeps
+running in the background.
+
 ### Fixed workflow vs dynamic agent
 
 | | Fixed workflow | Dynamic agent |
@@ -135,7 +153,7 @@ sequenceDiagram
 | Framework | Graphite event-driven workflow | Plain OpenAI function-calling loop |
 | Email review | Terminal | Browser modal over SSE |
 | Email text | Composed by a dedicated LLM node | Written by the agent, revised on request |
-| Duplicate emails | Exact match on name + meeting title + date | Fuzzy fingerprint similarity (≥ 0.75) |
+| Duplicate emails | Exact match on name + meeting title + date | Same name + same date + title similarity ≥ 0.75 |
 | Calendar invite in email | No (Meet link in the body) | Yes (`.ics` attachment) |
 | Strengths | Predictable, easy to test and reason about | Adapts to the notes (only calls the tools they require) |
 | Weaknesses | Every step always runs | Behaviour depends on the model following the prompt |
@@ -166,7 +184,7 @@ meeting_summary_workflow/
 │   │       └── email_sender_tool.py
 │   ├── services/                # framework-independent logic shared by both architectures
 │   │   ├── memory.py            # load/save company_memory.json
-│   │   ├── deduplication.py     # normalisation, fingerprints, similarity
+│   │   ├── deduplication.py     # normalisation, (date, title) fingerprints, similarity
 │   │   ├── contacts.py          # contacts.json lookup
 │   │   ├── ics.py               # .ics invite generation
 │   │   ├── email_service.py     # send via Gmail MCP server
@@ -195,12 +213,14 @@ Python 3.11 · [uv](https://docs.astral.sh/uv/) · OpenAI API (GPT-4o, GPT-4o-mi
 
 ## How the MCP servers talk to Google
 
-1. `src/integrations/mcp_client.call_mcp(url, tool, args)` opens a **streamable-HTTP MCP session**, calls one tool, parses the JSON result and closes the session. It raises `RuntimeError` if the tool reports an error.
+1. `src/integrations/mcp_client.call_mcp(url, tool, args)` opens a **streamable-HTTP MCP session**, calls one tool, parses the JSON result and closes the session. It raises `RuntimeError` (with the tool's message) if the tool reports an error.
 2. `mcp_servers/calendar_server.py` exposes `create_calendar_event(title, date, time, location, attendees)` and `delete_calendar_event(title)`. Attendee names are resolved to emails with `contacts.json`. Events are one hour long, in `Europe/Zurich`, and invitations are sent to the attendees.
 3. `mcp_servers/gmail_server.py` exposes `send_email(to_address, subject, body, ics_content="")`. It builds a MIME message, attaches the `.ics` if one is given, and sends it from the authenticated account.
 4. Both servers call `get_google_credentials()`. It reuses `token.json`, refreshes it if it has expired, and otherwise opens the browser OAuth consent flow using `credentials.json`.
 
 The servers own the Google credentials. The rest of the application only knows the MCP tool names and their arguments.
+
+The Google client library is synchronous, while FastMCP runs tools on an asyncio event loop. Every blocking call (credential refresh, HTTP request) therefore runs in a worker thread with `asyncio.to_thread`, and the wait for the Meet link uses `asyncio.sleep`, so a slow Google call never freezes the server.
 
 ---
 
@@ -250,15 +270,24 @@ uv run python main.py notes.txt       # or with no argument, paste notes and pre
 uv run python -m unittest discover -s tests -t . -v
 ```
 
-The suite runs **fully offline**. OpenAI clients and the MCP client are replaced by mocks, data files are redirected to a temporary directory, and a dummy API key is forced. The tests cannot send emails, touch a calendar or modify your memory file. They cover:
+Every automated test is **offline**. A dummy API key is forced, data files are redirected to a temporary directory, and no test can send an email, touch a calendar or modify your memory file.
 
-- text normalisation, meeting fingerprints and similarity
-- `.ics` generation
-- the agent's tool dispatch, duplicate detection, memory persistence, the full Send / Revise / Cancel flow and the LLM loop
-- API validation, `/confirm`, SSE streaming and serving the frontend
-- the workflow tools (memory deduplication, calendar node, composer helpers, sender review)
+| Category | Files | What is real | What is faked |
+|---|---|---|---|
+| Unit tests | `test_deduplication.py`, `test_ics.py` | pure functions | nothing needed |
+| Mocked integration tests | `test_agent.py`, `test_api.py`, `test_workflow_tools.py` | agent loop and tool dispatch, FastAPI routes, SSE stream, session cleanup, Graphite tools, memory files | OpenAI client, `call_mcp` |
+| MCP server tests | `test_calendar_server.py`, `test_gmail_server.py` | MCP tool code, MIME building, event-loop responsiveness | Google client (with simulated latency) |
+| Local protocol integration | `test_mcp_transport.py` | MCP client ↔ Calendar MCP server over streamable HTTP on localhost | Google client |
+| **Real external API tests** | **none automated** | OpenAI, Gmail, Google Calendar, OAuth | n/a |
 
-The LLM prompts themselves and the real Google and MCP calls are **not** tested automatically.
+Tests named `test_regression_*` reproduce a bug that has since been fixed.
+
+**Manual check against the real APIs** (sends a real email and creates a real event; use your own address in `contacts.json`):
+1. Start both MCP servers and the web app, and paste the example notes below.
+2. Check that the email preview appears, then click Revise, then Send, and that the email arrives with an `invite.ics`.
+3. Check that the "Team Sync" event exists with a Meet link and that "Weekly Check-in" was deleted.
+4. Run the same notes again: the agent should report the emails as already sent.
+5. Run `uv run python main.py notes.txt` and answer `Y` / `N` / `C` in the terminal.
 
 ---
 
@@ -293,18 +322,13 @@ This is a prototype for a single user running locally, not a production service.
 - **No authentication** on the web API.
 - The workflow's `MemoryTool` appends decisions and action items on every run, even for the same notes.
 
-### Known issues (found during the refactoring, intentionally *not* fixed there)
-
-1. **The CLI workflow crashes before sending the first email.** `EmailSenderTool.process_email` passes `current_data=` to `MemoryTool.email_already_sent` / `record_sent_email`, which don't accept it, so it raises a `TypeError`. This is reproduced by `test_known_bug_process_email_passes_unsupported_argument` (an expected failure).
-2. **The agent's duplicate detection compares different fingerprints.** The `check_email_sent` schema only exposes name, title and date, but `record_email_sent` can store attendees, decisions and tasks. A check against such a record of the *same* meeting scores about 0.25 (below 0.75), so the duplicate is missed. Meanwhile, *different* meetings with similar titles ("Binome team meeting" vs "Binome team sync") score 0.74. The meeting date is not used.
-3. **The `.ics` fallback can pick the wrong event.** If the LLM omits the next-meeting fields, the invite uses the *last* event cached in memory, which may come from a previous meeting. Its time and location are ignored, so it falls back to 09:00 and TBD.
-4. **SSE timeout during email review.** If no event arrives for 120 s (for example, the user takes longer to review an email), the stream ends with "Agent timed out." and the agent task is left waiting on a confirmation that can no longer arrive. This was found by reading the code, not tested.
-5. The Calendar MCP server calls `time.sleep(1)` inside an `async` tool, which blocks its event loop. It also uses the deprecated `datetime.utcnow()`.
+- **Duplicate detection is heuristic.** Character similarity handles reworded titles ("Binome team mtg" scores 0.88) but not reordered ones ("Team meeting (Binome)" scores 0.60, so the email would be sent again after human review). Two different meetings on the same day with near-identical titles would be treated as one. The CLI workflow uses a stricter exact match on name, title and date.
+- **120 s per agent event**, including the time the user takes to review an email. After that the run is cancelled and must be restarted.
+- If the LLM omits the next-meeting fields and sends emails *before* creating the calendar event (the order the system prompt asks for), those emails have no `.ics`.
 
 ### Possible improvements
 
-- Fix the known issues above, each with a regression test.
-- Identify people by email or ID instead of name. Use the meeting date and a consistent fingerprint for deduplication.
+- Identify people by email or ID instead of name, and use one duplicate rule in both architectures.
 - Replace the JSON files with SQLite and pass the workflow's data between nodes instead of through a temp file.
-- Add a confirmation timeout and cancellation for abandoned sessions.
+- Give email review its own (longer) timeout, separate from the 120 s agent-event timeout.
 - Evaluate prompt quality with a small labelled set of meeting notes.
