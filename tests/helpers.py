@@ -34,6 +34,7 @@ class OfflineTestCase(unittest.IsolatedAsyncioTestCase):
     """Base class: isolated data files + mocked MCP client."""
 
     contacts: dict = {"Alice": "alice@example.com", "Bob": "bob@example.com"}
+    mock_mcp: bool = True  # False only for tests that talk to a local MCP server
 
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -50,7 +51,8 @@ class OfflineTestCase(unittest.IsolatedAsyncioTestCase):
             self._start(patch(target, str(paths[key])))
 
         self.mcp = AsyncMock(return_value={})
-        self._start(patch(MCP_TARGET, self.mcp))
+        if self.mock_mcp:
+            self._start(patch(MCP_TARGET, self.mcp))
 
     def _start(self, patcher) -> None:
         patcher.start()
