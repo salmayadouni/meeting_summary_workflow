@@ -179,6 +179,16 @@ or date, the agent uses the last event *it created in the same run*, never an ol
 Missing time and location default to 09:00 and TBD. With nothing reliable to attach, the email is sent
 without an invite.
 
+**Tool-argument validation.** The JSON schemas tell the model what to send; `src/agent/tool_args.py`
+checks what it actually sent, with one small Pydantic model per tool, *before* any handler runs.
+Malformed JSON, a non-object, a missing or empty required field, a wrong type, an invalid value
+(`recipient_type` other than attendee/absent, a calendar date that is not `YYYY-MM-DD`, a time that is
+not `HH:MM`) and unknown tool names are all answered with a structured result
+(`{"status": "invalid_arguments" | "unknown_tool", "errors": [...], "detail": "No action was taken…"}`)
+that the model can use to correct the call. Nothing is sent, created, deleted or recorded, and the run
+continues. Strings are stripped and unknown extra fields ignored. A test keeps the models and the JSON
+schemas in sync.
+
 **Iteration budget.** Each loop iteration is one LLM call plus the tools it requests. The loop runs at
 most `AGENT_MAX_ITERATIONS` times (default 20, set in `.env`; a normal run needs about one per email
 plus a few for the calendar and summary). If the model is still requesting tools at that point, the run

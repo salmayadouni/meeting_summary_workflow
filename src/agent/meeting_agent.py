@@ -16,6 +16,7 @@ from typing import Any, Awaitable, Callable
 import openai
 
 from src.agent.prompts import EMAIL_REVISION_PROMPT, SYSTEM_PROMPT
+from src.agent.tool_args import InvalidToolCall, parse_arguments, validate_tool_args
 from src.agent.tool_schemas import TOOLS
 from src import config
 from src.config import OPENAI_API_KEY
@@ -115,23 +116,32 @@ class MeetingAgent:
     async def _run_tool_call(self, tool_call) -> dict:
         """Execute one tool call, report it to the UI and return the `tool` message for the LLM."""
         name = tool_call.function.name
-        args = json.loads(tool_call.function.arguments)
+        raw  = tool_call.function.arguments
 
-        await self.emit({"type": "tool_call", "tool": name, "args": args})
-        result = await self._execute(name, args)
+        try:
+            args = parse_arguments(raw)
+        except ValueError as exc:
+            # Malformed JSON: nothing is executed; the model is told why and may retry.
+            await self.emit({"type": "tool_call", "tool": name, "args": {"_raw": (raw or "")[:200]}})
+            result: ToolResult = InvalidToolCall(name, "invalid_arguments", [str(exc)]).result
+        else:
+            await self.emit({"type": "tool_call", "tool": name, "args": args})
+            result = await self._execute(name, args)
         await self.emit({"type": "tool_result", "tool": name, "result": result})
 
-        if name == "format_summary":
-            await self.emit({"type": "result", "content": args.get("summary", "")})
+        if name == "format_summary" and isinstance(result, dict) and "summary" in result:
+            await self.emit({"type": "result", "content": result["summary"]})
 
         return {"role": "tool", "tool_call_id": tool_call.id, "content": json.dumps(result)}
 
     async def _execute(self, tool_name: str, args: dict) -> ToolResult:
-        """Dispatch a tool call to its handler."""
-        handler = self._handlers.get(tool_name)
-        if handler is None:
-            return {"error": f"Unknown tool: {tool_name}"}
-        return await handler(args)
+        """Validate the arguments, then dispatch to the handler. Invalid calls have no side effect."""
+        try:
+            valid_args = validate_tool_args(tool_name, args)
+        except InvalidToolCall as exc:
+            logger.warning("Rejected tool call: %s", exc)
+            return exc.result
+        return await self._handlers[tool_name](valid_args)
 
     async def emit(self, event: dict) -> None:
         """Push an SSE event to the browser (no-op without a UI session)."""

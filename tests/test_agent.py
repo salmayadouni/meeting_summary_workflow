@@ -438,7 +438,8 @@ class DispatchTests(AgentTestCase):
         self.assertEqual(await self.agent._execute("format_summary", {"summary": "Done."}), {"summary": "Done."})
 
     async def test_unknown_tool_returns_error(self):
-        self.assertEqual(await self.agent._execute("launch_rocket", {}), {"error": "Unknown tool: launch_rocket"})
+        result = await self.agent._execute("launch_rocket", {})
+        self.assertEqual((result["status"], result["tool"]), ("unknown_tool", "launch_rocket"))
 
 
 class AgentLoopTests(AgentTestCase):
