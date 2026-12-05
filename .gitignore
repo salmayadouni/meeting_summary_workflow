@@ -1,8 +1,19 @@
-token.json
-contacts.json
-credentials.json
-eval_report.json
-temp_pipeline_data.json
+# ── Secrets & credentials ───────────────────────────────────
 .env
-__pycache__
+credentials.json
+token.json
+
+# ── Local / personal data (generated at runtime) ────────────
 company_memory.json
+contacts.json
+temp_pipeline_data.json
+eval_report.json
+
+# ── Python ──────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# ── OS / editor ─────────────────────────────────────────────
+.DS_Store
