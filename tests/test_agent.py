@@ -207,21 +207,58 @@ class SendEmailTests(AgentTestCase):
         self.assertTrue(self.session.sse_queue.empty())
         self.mcp.assert_not_awaited()
 
-    async def test_invite_falls_back_to_last_created_event_in_memory(self):
-        self.write_memory({"sent_emails": [], "created_calendar_events": [
-            {"title": "Retro", "date": "2026-07-01", "time": "15:00", "location": "Room B"},
-        ]})
-        args = {k: v for k, v in EMAIL_ARGS.items() if not k.startswith("next_meeting")}
+    async def send_and_confirm(self, args: dict) -> dict:
         task = asyncio.create_task(self.agent._execute("send_email_with_confirmation", args))
         await next_event(self.session, "confirm_email")
         await reply(self.session, "Y")
-        result = await task
+        return await task
+
+    async def test_regression_stale_event_from_previous_run_is_not_attached(self):
+        """Regression: the fallback took the last event in memory, possibly from another meeting."""
+        self.write_memory({"created_calendar_events": [
+            {"title": "Retro", "date": "2026-04-01", "time": "15:00", "location": "Room B"},
+        ]})
+        args = {k: v for k, v in EMAIL_ARGS.items() if not k.startswith("next_meeting")}
+
+        result = await self.send_and_confirm(args)
+
+        self.assertFalse(result["calendar_invite_attached"])
+        self.assertEqual(self.mcp.await_args.args[2]["ics_content"], "")
+
+    async def test_regression_fallback_uses_event_created_in_this_run_with_its_time_and_place(self):
+        """Regression: defaults (09:00 / TBD) were applied before the fallback, hiding the event's own values."""
+        await self.agent._execute("create_calendar_event", {
+            "title": "Team Sync", "date": "2026-05-11", "time": "15:00", "location": "Room B", "attendees": [],
+        })
+        args = {k: v for k, v in EMAIL_ARGS.items() if not k.startswith("next_meeting")}
+
+        result = await self.send_and_confirm(args)
 
         self.assertTrue(result["calendar_invite_attached"])
         ics = self.mcp.await_args.args[2]["ics_content"]
-        self.assertIn("SUMMARY:Retro", ics)
-        # time/location keep their defaults (09:00 / TBD): see "Known issues" in README
-        self.assertIn("DTSTART:20260701T090000", ics)
+        self.assertIn("SUMMARY:Team Sync", ics)
+        self.assertIn("DTSTART:20260511T150000", ics)
+        self.assertIn("LOCATION:Room B", ics)
+
+    async def test_partial_next_meeting_args_are_not_mixed_with_another_event(self):
+        await self.agent._execute("create_calendar_event", {
+            "title": "Team Sync", "date": "2026-05-11", "time": "15:00", "location": "Room B", "attendees": [],
+        })
+        args = {k: v for k, v in EMAIL_ARGS.items() if not k.startswith("next_meeting")}
+        args["next_meeting_title"] = "Something else"  # title without a date
+
+        await self.send_and_confirm(args)
+
+        ics = self.mcp.await_args.args[2]["ics_content"]
+        self.assertIn("SUMMARY:Team Sync", ics)
+        self.assertNotIn("Something else", ics)
+
+    async def test_missing_time_and_location_default_to_9am_and_tbd(self):
+        args = dict(EMAIL_ARGS, next_meeting_time="", next_meeting_location=None)
+        await self.send_and_confirm(args)
+        ics = self.mcp.await_args.args[2]["ics_content"]
+        self.assertIn("DTSTART:20260511T090000", ics)
+        self.assertIn("LOCATION:TBD", ics)
 
     async def test_no_next_meeting_sends_without_invite(self):
         args = {k: v for k, v in EMAIL_ARGS.items() if not k.startswith("next_meeting")}

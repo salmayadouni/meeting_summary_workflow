@@ -43,6 +43,8 @@ class MeetingAgent:
     def __init__(self, session_id: str | None = None):
         self.session_id = session_id
         self.client     = openai.AsyncOpenAI(api_key=OPENAI_API_KEY)
+        # Calendar events created by this agent run (used for email invites).
+        self._events_created_this_run: list[dict] = []
         self._handlers: dict[str, ToolHandler] = {
             "check_email_sent":             self._check_email_sent,
             "send_email_with_confirmation": self._send_email_with_confirmation,
@@ -198,31 +200,31 @@ class MeetingAgent:
         )
         return response.choices[0].message.content.strip()
 
-    @staticmethod
-    def _next_meeting_invite(args: dict) -> str:
+    def _next_meeting_invite(self, args: dict) -> str:
         """
-        Build the .ics invite for the next meeting from the tool arguments,
-        falling back to the last calendar event cached in memory if the LLM
-        did not pass a title and date. Returns "" if there is nothing to attach.
+        Build the .ics invite for the next meeting from the tool arguments.
+
+        If the LLM did not pass both a title and a date, fall back to the last
+        event created *during this run* (never to older events in memory, which
+        may belong to another meeting). Defaults (09:00, TBD) are applied last,
+        so they never hide the event's own time and location.
+        Returns "" when there is nothing reliable to attach.
         """
-        title    = args.get("next_meeting_title", "").strip()
-        date     = args.get("next_meeting_date", "").strip()
-        time     = args.get("next_meeting_time", "09:00").strip() or "09:00"
-        location = args.get("next_meeting_location", "TBD").strip() or "TBD"
+        meeting = {
+            field: (args.get(f"next_meeting_{field}") or "").strip()
+            for field in ("title", "date", "time", "location")
+        }
+        if not (meeting["title"] and meeting["date"]):
+            if not self._events_created_this_run:
+                return ""
+            meeting = self._events_created_this_run[-1]
 
-        if not (title and date):
-            try:
-                events = load_memory().get("created_calendar_events", [])
-                if events:
-                    last = events[-1]
-                    title    = title    or last.get("title", "")
-                    date     = date     or last.get("date", "")
-                    time     = time     or last.get("time", "09:00")
-                    location = location or last.get("location", "TBD")
-            except Exception:
-                logger.warning("Could not read memory for the calendar invite fallback", exc_info=True)
-
-        return generate_ics(title, date, time, location) if title and date else ""
+        return generate_ics(
+            meeting["title"],
+            meeting["date"],
+            meeting.get("time") or "09:00",
+            meeting.get("location") or "TBD",
+        )
 
     # ── Calendar tools ────────────────────────────────────────────────
 
@@ -230,15 +232,13 @@ class MeetingAgent:
         result = await calendar_service.create_event(
             args["title"], args["date"], args["time"], args["location"], args.get("attendees", [])
         )
-        # Remember the event so emails can attach it as an invite (see _next_meeting_invite).
+        event = {key: args[key] for key in ("title", "date", "time", "location")}
+        self._events_created_this_run.append(event)  # see _next_meeting_invite
+
+        # Also persist it: the workflow's MemoryTool uses this list to skip known events.
         try:
             memory = load_memory()
-            memory["created_calendar_events"].append({
-                "title":    args["title"],
-                "date":     args["date"],
-                "time":     args["time"],
-                "location": args["location"],
-            })
+            memory["created_calendar_events"].append(event)
             save_memory(memory)
         except Exception:
             logger.warning("Could not cache the created event in memory", exc_info=True)
