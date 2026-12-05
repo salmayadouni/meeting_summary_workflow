@@ -42,15 +42,17 @@ async def call_mcp(server_url: str, tool_name: str, arguments: dict) -> dict | l
             logger.debug("MCP call → %s::%s(%s)", server_url, tool_name, arguments)
             result = await session.call_tool(tool_name, arguments)
 
-            if result.isError:
-                error_text = result.content[0].text if result.content else "unknown error"
-                raise RuntimeError(f"MCP tool '{tool_name}' returned error: {error_text}")
+    # Raise only after the client's task groups have closed: an exception raised
+    # inside them would reach the caller wrapped in an ExceptionGroup.
+    if result.isError:
+        error_text = result.content[0].text if result.content else "unknown error"
+        raise RuntimeError(f"MCP tool '{tool_name}' returned error: {error_text}")
 
-            if not result.content:
-                return {}
+    if not result.content:
+        return {}
 
-            raw = result.content[0].text
-            try:
-                return json.loads(raw)
-            except (json.JSONDecodeError, TypeError):
-                return {"raw": raw}
+    raw = result.content[0].text
+    try:
+        return json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return {"raw": raw}

@@ -70,8 +70,8 @@ class CalendarMcpTransportTests(OfflineTestCase):
             self.assertEqual(result[0]["status"], "deleted")
 
         with self.subTest("a tool error is raised by the client"):
-            # KNOWN ISSUE: the RuntimeError arrives wrapped in an ExceptionGroup.
-            with self.assertRaises(ExceptionGroup):
+            # Regression: the RuntimeError used to arrive wrapped in an ExceptionGroup.
+            with self.assertRaisesRegex(RuntimeError, "MCP tool 'create_calendar_event' returned error: .*not-a-date"):
                 await calendar_service.create_event("Bad", "not-a-date", "10:00", "Room", [])
 
 
