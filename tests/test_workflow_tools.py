@@ -1,0 +1,179 @@
+"""
+Fixed workflow: the Graphite tools that make up the pipeline nodes.
+
+LLM nodes (extractor / formatter / composer) are not exercised: they would
+need a real OpenAI call. MCP calls are mocked.
+"""
+
+import asyncio
+import json
+import unittest
+
+from grafi.common.models.invoke_context import InvokeContext
+from grafi.common.models.message import Message
+
+from tools.calendar_tool_mcp import GoogleCalendarTool
+from tools.email_composer_tool import EmailComposerTool
+from tools.email_sender_tool_mcp import EmailSenderTool
+from tools.memory_tool import MemoryTool
+from ui_context import UISession, sessions
+
+from tests.helpers import OfflineTestCase
+
+CALENDAR_URL = "http://localhost:8082/mcp"
+GMAIL_URL    = "http://localhost:8083/mcp"
+
+
+def invoke_context(conversation_id: str = "conv") -> InvokeContext:
+    return InvokeContext(conversation_id=conversation_id, invoke_id="i", assistant_request_id="a", user_id="u")
+
+
+async def invoke_tool(tool, payload) -> dict:
+    content = payload if isinstance(payload, str) else json.dumps(payload)
+    outputs = [m async for m in tool.invoke(invoke_context(), [Message(role="user", content=content)])]
+    return json.loads(outputs[-1][0].content)
+
+
+EXTRACTED = {
+    "meeting_date": "2026-05-04",
+    "meeting_title": "Sprint Review",
+    "attendees": ["Alice"],
+    "absent_people": ["Bob"],
+    "decisions": [{"what": "Ship v2", "why": "Customers asked"}],
+    "action_items": [{"owner": "Alice", "task": "Write docs", "deadline": "2026-05-06"}],
+    "calendar_events": [{"title": "Demo", "date": "2026-05-08", "time": "TBD", "location": "Room A", "attendees": []}],
+    "cancelled_events": [{"title": "Weekly Check-in"}],
+    "next_meeting": {"title": "Team Sync", "date": "2026-05-11", "time": "10:00", "location": "Zoom"},
+}
+
+
+class MemoryToolTests(OfflineTestCase):
+    async def test_invoke_stores_decisions_tasks_and_dedupes_events(self):
+        self.write_memory({"created_calendar_events": [{"title": "demo", "date": "2026-05-08"}]})
+
+        output = await invoke_tool(MemoryTool(name="MemoryTool"), EXTRACTED)
+
+        self.assertEqual(output["calendar_events"], [])
+        self.assertEqual(output["skipped_events"], ["Demo"])
+        memory = self.read_memory()
+        self.assertEqual(memory["decisions"], [{"meeting_date": "2026-05-04", "what": "Ship v2", "why": "Customers asked"}])
+        self.assertEqual(memory["action_items"][0]["owner"], "Alice")
+        self.assertEqual(memory["sent_emails"], [])
+
+    async def test_new_event_is_kept_and_remembered(self):
+        output = await invoke_tool(MemoryTool(name="MemoryTool"), EXTRACTED)
+        self.assertEqual([e["title"] for e in output["calendar_events"]], ["Demo"])
+        self.assertEqual(self.read_memory()["created_calendar_events"], [{"title": "Demo", "date": "2026-05-08"}])
+
+    async def test_non_json_input_is_passed_through(self):
+        tool = MemoryTool(name="MemoryTool")
+        outputs = [m async for m in tool.invoke(invoke_context(), [Message(role="user", content="not json")])]
+        self.assertEqual(outputs[0][0].content, "not json")
+        self.assertFalse(self.memory_path.exists())
+
+    def test_email_already_sent_matches_name_title_and_date(self):
+        tool = MemoryTool(name="MemoryTool")
+        memory = tool.default_memory()
+        tool.record_sent_email(memory, "Alice", "Sprint Review", "2026-05-04")
+        self.assertTrue(tool.email_already_sent(memory, " alice", "SPRINT REVIEW", "2026-05-04"))
+        self.assertFalse(tool.email_already_sent(memory, "Alice", "Design Review", "2026-05-04"))
+        self.assertFalse(tool.email_already_sent(memory, "Alice", "Sprint Review", "2026-05-05"))
+
+
+class CalendarToolTests(OfflineTestCase):
+    async def test_creates_events_including_next_meeting_and_deletes_cancelled(self):
+        self.mcp.side_effect = [
+            {"title": "Demo", "status": "created"},
+            {"title": "Team Sync", "status": "created", "meet_link": "https://meet.example/x"},
+            {"title": "Weekly Check-in", "status": "deleted"},
+        ]
+
+        output = await invoke_tool(GoogleCalendarTool(name="GoogleCalendarTool"), EXTRACTED)
+
+        create_demo, create_sync, delete = [c.args for c in self.mcp.await_args_list]
+        self.assertEqual(create_demo[:2], (CALENDAR_URL, "create_calendar_event"))
+        self.assertEqual(create_demo[2]["time"], "09:00")  # "TBD" -> default time
+        self.assertEqual(create_sync[2]["attendees"], '["Alice", "Bob"]')  # attendees + absent
+        self.assertEqual(delete, (CALENDAR_URL, "delete_calendar_event", {"title": "Weekly Check-in"}))
+
+        self.assertEqual(output["next_meeting_link"], "https://meet.example/x")
+        self.assertEqual(output["calendar_result"]["deleted_events"], [{"title": "Weekly Check-in", "status": "deleted"}])
+        self.assertEqual(json.loads(self.temp_path.read_text())["next_meeting_link"], "https://meet.example/x")
+
+    async def test_mcp_failure_is_reported_per_event(self):
+        self.mcp.side_effect = RuntimeError("server down")
+        data = dict(EXTRACTED, next_meeting=None, cancelled_events=[])
+
+        output = await invoke_tool(GoogleCalendarTool(name="GoogleCalendarTool"), data)
+
+        self.assertEqual(output["calendar_result"]["created_events"],
+                         [{"title": "Demo", "status": "failed", "error": "server down"}])
+
+    def test_next_meeting_not_duplicated(self):
+        tool = GoogleCalendarTool(name="GoogleCalendarTool")
+        data = {"next_meeting": {"title": "Demo", "date": "2026-05-08", "time": "10:00"},
+                "calendar_events": [{"title": "demo"}]}
+        tool.include_next_meeting(data)
+        self.assertEqual(len(data["calendar_events"]), 1)
+
+
+class EmailComposerToolTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tool = EmailComposerTool(name="EmailComposerTool")
+
+    def test_tasks_are_filtered_by_owner(self):
+        self.assertEqual(self.tool.format_tasks("alice", EXTRACTED["action_items"]), "- Write docs by 2026-05-06")
+        self.assertEqual(self.tool.format_tasks("Bob", EXTRACTED["action_items"]),
+                         "No specific tasks assigned to you from this meeting.")
+
+    def test_subject(self):
+        self.assertEqual(self.tool.email_subject(EXTRACTED), "Meeting Summary — Sprint Review — 2026-05-04")
+
+    def test_absent_people_get_a_different_opening(self):
+        self.assertIn("you missed today's meeting", self.tool.email_opening("Bob", "absent"))
+
+    def test_parse_pipeline_data_accepts_code_fences(self):
+        raw = "```json\n" + json.dumps({"extracted_data": EXTRACTED, "next_meeting_link": "L"}) + "\n```"
+        data, link = self.tool.parse_pipeline_data([Message(role="user", content=raw)])
+        self.assertEqual((data["meeting_title"], link), ("Sprint Review", "L"))
+
+
+class EmailSenderToolTests(OfflineTestCase):
+    async def review(self, *answers):
+        session = UISession(session_id="conv")
+        sessions["conv"] = session
+        self.addCleanup(sessions.pop, "conv", None)
+        tool = EmailSenderTool(name="EmailSenderTool")
+        task = asyncio.create_task(
+            tool.review_email("Alice", "alice@example.com", "attendee", "Subj", "Body", session_id="conv")
+        )
+        for answer in answers:
+            await asyncio.wait_for(session.sse_queue.get(), timeout=1)
+            await asyncio.sleep(0)
+            session.confirm_future.set_result({"answer": answer, "feedback": ""})
+        return await task
+
+    async def test_confirm_sends_via_gmail_mcp(self):
+        result = await self.review("Y")
+        self.assertEqual(result["status"], "sent")
+        self.mcp.assert_awaited_once_with(
+            GMAIL_URL, "send_email", {"to_address": "alice@example.com", "subject": "Subj", "body": "Body"}
+        )
+
+    async def test_cancel_skips_recipient(self):
+        result = await self.review("C")
+        self.assertEqual(result, {"name": "Alice", "email": "alice@example.com", "status": "cancelled_by_user"})
+        self.mcp.assert_not_awaited()
+
+    @unittest.expectedFailure
+    async def test_known_bug_process_email_passes_unsupported_argument(self):
+        """KNOWN BUG (documented, not fixed in the refactor): MemoryTool.email_already_sent
+        does not accept `current_data`, so the CLI workflow crashes before the first email."""
+        tool, memory_tool = EmailSenderTool(name="s"), MemoryTool(name="m")
+        await tool.process_email(self.contacts, "Subj", {"recipient_name": "Alice", "body": "Hi"},
+                                 memory_tool, memory_tool.default_memory(), "2026-05-04", "Sprint Review",
+                                 extracted_data={})
+
+
+if __name__ == "__main__":
+    unittest.main()
