@@ -2,7 +2,7 @@
 
 import unittest
 
-from src.agent.meeting_agent import _generate_ics as generate_ics
+from src.services.ics import generate_ics
 
 
 class GenerateIcsTests(unittest.TestCase):

@@ -20,12 +20,12 @@ logging.disable(logging.CRITICAL)  # expected-error tests would otherwise print 
 
 # Module attributes holding data-file paths, and the MCP entry points to stub.
 PATH_TARGETS = {
-    "memory":   ["src.agent.meeting_agent.MEMORY_FILE", "src.workflow.tools.memory_tool.MEMORY_FILE"],
-    "contacts": ["src.agent.meeting_agent.CONTACTS_FILE", "src.workflow.tools.email_sender_tool.CONTACTS_FILE"],
+    "memory":   ["src.config.MEMORY_FILE", "src.workflow.tools.memory_tool.MEMORY_FILE"],
+    "contacts": ["src.config.CONTACTS_FILE", "src.workflow.tools.email_sender_tool.CONTACTS_FILE"],
     "temp":     ["src.workflow.tools.calendar_tool.TEMP_FILE", "src.workflow.tools.email_sender_tool.TEMP_FILE"],
 }
 MCP_TARGETS = [
-    "src.agent.meeting_agent.call_mcp",
+    "src.integrations.mcp_client.call_mcp",
     "src.workflow.tools.calendar_tool.call_mcp",
     "src.workflow.tools.email_sender_tool.call_mcp",
 ]
