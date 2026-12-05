@@ -4,7 +4,7 @@ mcp_client.py — Thin async helper for calling tools on a FastMCP server.
 Usage:
     from src.integrations.mcp_client import call_mcp
 
-    result = await call_mcp("http://localhost:8082/mcp", "create_calendar_event", {
+    result = await call_mcp("http://127.0.0.1:8082/mcp", "create_calendar_event", {
         "title": "Sprint Review",
         "date":  "2026-05-12",
         ...
@@ -25,7 +25,7 @@ async def call_mcp(server_url: str, tool_name: str, arguments: dict) -> dict | l
     Connect to an MCP server, call one tool, and return the parsed result.
 
     Args:
-        server_url: Full URL of the MCP server, e.g. "http://localhost:8082/mcp".
+        server_url: Full URL of the MCP server, e.g. "http://127.0.0.1:8082/mcp".
         tool_name:  Name of the tool to call.
         arguments:  Dict of arguments to pass to the tool.
 

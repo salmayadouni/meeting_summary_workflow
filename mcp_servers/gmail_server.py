@@ -20,10 +20,13 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from googleapiclient.discovery import build  # noqa: E402
 
-from src.config import GMAIL_MCP_PORT  # noqa: E402
+from src.config import GMAIL_MCP_PORT, MCP_HOST, MCP_PATH  # noqa: E402
 from src.integrations.google_auth import get_google_credentials  # noqa: E402
 
-mcp = FastMCP("Gmail MCP Server")
+# Passing a loopback host here (not later via mcp.settings) also makes FastMCP
+# enable its DNS-rebinding protection: only Host/Origin headers naming
+# 127.0.0.1 / localhost / [::1] are accepted.
+mcp = FastMCP("Gmail MCP Server", host=MCP_HOST, port=GMAIL_MCP_PORT, streamable_http_path=MCP_PATH)
 
 
 def _service():
@@ -77,8 +80,5 @@ async def send_email(
 
 
 if __name__ == "__main__":
-    print(f"Starting Gmail MCP Server on http://0.0.0.0:{GMAIL_MCP_PORT}/mcp")
-    mcp.settings.host = "0.0.0.0"
-    mcp.settings.port = GMAIL_MCP_PORT
-    mcp.settings.streamable_http_path = "/mcp"
+    print(f"Starting Gmail MCP Server on http://{mcp.settings.host}:{mcp.settings.port}{mcp.settings.streamable_http_path}")
     mcp.run(transport="streamable-http")

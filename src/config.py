@@ -27,10 +27,17 @@ AGENT_UI_DIR     = FRONTEND_DIR / "agent"      # served by src/api/app.py
 WORKFLOW_UI_DIR  = FRONTEND_DIR / "workflow"   # served by src/api/workflow_app.py
 
 # ── MCP servers ──────────────────────────────────────────────
+# The MCP servers act with the user's Google credentials and have no
+# authentication of their own, so they listen on the loopback interface only:
+# reachable from this machine, not from the network. This suits a local,
+# single-user app; it is NOT a substitute for authentication if the servers
+# were ever deployed on a shared host or across machines (see README).
+MCP_HOST          = "127.0.0.1"   # explicit IPv4 loopback: "localhost" may resolve to ::1 first
+MCP_PATH          = "/mcp"
 CALENDAR_MCP_PORT = 8082
 GMAIL_MCP_PORT    = 8083
-CALENDAR_MCP_URL  = f"http://localhost:{CALENDAR_MCP_PORT}/mcp"
-GMAIL_MCP_URL     = f"http://localhost:{GMAIL_MCP_PORT}/mcp"
+CALENDAR_MCP_URL  = f"http://{MCP_HOST}:{CALENDAR_MCP_PORT}{MCP_PATH}"
+GMAIL_MCP_URL     = f"http://{MCP_HOST}:{GMAIL_MCP_PORT}{MCP_PATH}"
 
 # ── Google OAuth scopes ──────────────────────────────────────
 GOOGLE_SCOPES = [

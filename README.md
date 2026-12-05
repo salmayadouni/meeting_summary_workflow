@@ -240,6 +240,10 @@ Python 3.11 · [uv](https://docs.astral.sh/uv/) · OpenAI API (GPT-4o, GPT-4o-mi
 
 The servers own the Google credentials. The rest of the application only knows the MCP tool names and their arguments.
 
+**Network exposure.** The MCP servers have no authentication: whoever can reach them can send email and edit the calendar *as you*. They therefore listen on the loopback interface only (`MCP_HOST = "127.0.0.1"` in `src/config.py`, used by both the servers and the client URLs). Because the host is passed to the `FastMCP(...)` constructor, FastMCP also enables its DNS-rebinding protection: requests whose `Host`/`Origin` header is not `127.0.0.1`, `localhost` or `[::1]` are refused with `421`, so a malicious web page open in your browser cannot drive the servers through a rebound domain name.
+
+This fits a **local, single-user** app, where the only legitimate client runs on the same machine. It is *not* an access-control mechanism: any process running on the same machine (any local user, any script) can still call the tools. If the servers were ever split across machines or shared, loopback binding would have to be replaced by real authentication (e.g. OAuth bearer tokens or mutual TLS) and TLS, not simply re-opened to `0.0.0.0`.
+
 The Google client library is synchronous, while FastMCP runs tools on an asyncio event loop. Every blocking call (credential refresh, HTTP request) therefore runs in a worker thread with `asyncio.to_thread`, and the wait for the Meet link uses `asyncio.sleep`, so a slow Google call never freezes the server.
 
 ---
@@ -353,7 +357,7 @@ This is a prototype for a single user running locally, not a production service.
 - **People are identified by name only.** Two people with the same name are treated as one, and a name must match `contacts.json` exactly.
 - **Hard-coded context:** the extractor prompt says "Current year: 2026", the calendar timezone is `Europe/Zurich`, events last one hour, and the team name "Binome" appears in prompts and email signatures.
 - **In-memory sessions:** UI sessions live in a process-local dict, so only a single Uvicorn worker is supported.
-- **No authentication** on the web API.
+- **No authentication** on the web API or the MCP servers. Both MCP servers are bound to `127.0.0.1` (see [Network exposure](#how-the-mcp-servers-talk-to-google)), which keeps them off the network but does not authenticate local processes.
 - The workflow's `MemoryTool` appends decisions and action items on every run, even for the same notes.
 - **The fixed workflow is bound to one event loop.** `src/workflow/pipeline.py` builds the Graphite
   topics, nodes and workflow as module-level objects. They can be invoked many times *on the same asyncio

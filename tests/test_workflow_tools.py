@@ -21,8 +21,8 @@ from src.session import UISession, sessions
 
 from tests.helpers import OfflineTestCase
 
-CALENDAR_URL = "http://localhost:8082/mcp"
-GMAIL_URL    = "http://localhost:8083/mcp"
+CALENDAR_URL = "http://127.0.0.1:8082/mcp"
+GMAIL_URL    = "http://127.0.0.1:8083/mcp"
 
 
 def invoke_context(conversation_id: str = "conv") -> InvokeContext:

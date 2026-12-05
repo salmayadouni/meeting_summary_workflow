@@ -11,6 +11,7 @@ import socket
 import unittest
 from unittest.mock import patch
 
+import httpx
 import uvicorn
 
 from mcp_servers import calendar_server
@@ -34,7 +35,8 @@ class CalendarMcpTransportTests(OfflineTestCase):
 
     async def start_server(self) -> None:
         port = free_port()
-        self._start(patch.object(config, "CALENDAR_MCP_URL", f"http://127.0.0.1:{port}/mcp"))
+        self.url = f"http://127.0.0.1:{port}/mcp"
+        self._start(patch.object(config, "CALENDAR_MCP_URL", self.url))
         server = uvicorn.Server(uvicorn.Config(
             calendar_server.mcp.streamable_http_app(), host="127.0.0.1", port=port, log_level="error",
         ))
@@ -73,6 +75,16 @@ class CalendarMcpTransportTests(OfflineTestCase):
             # Regression: the RuntimeError used to arrive wrapped in an ExceptionGroup.
             with self.assertRaisesRegex(RuntimeError, "MCP tool 'create_calendar_event' returned error: .*not-a-date"):
                 await calendar_service.create_event("Bad", "not-a-date", "10:00", "Room", [])
+
+        with self.subTest("DNS-rebinding protection: a foreign Host header is refused"):
+            # A web page on evil.example that rebinds its name to 127.0.0.1 would send this Host.
+            async with httpx.AsyncClient() as client:
+                response = await client.post(
+                    self.url, headers={"Host": "evil.example:80", "Content-Type": "application/json",
+                                       "Accept": "application/json, text/event-stream"},
+                    json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+                )
+            self.assertEqual(response.status_code, 421)
 
 
 if __name__ == "__main__":

@@ -17,8 +17,8 @@ from tests.helpers import (
     fake_tool_call,
 )
 
-CALENDAR_URL = "http://localhost:8082/mcp"
-GMAIL_URL    = "http://localhost:8083/mcp"
+CALENDAR_URL = "http://127.0.0.1:8082/mcp"
+GMAIL_URL    = "http://127.0.0.1:8083/mcp"
 
 EMAIL_ARGS = {
     "recipient_name": "Alice",
