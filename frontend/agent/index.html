@@ -764,6 +764,7 @@ async function run() {
   addUserMsg(notes);
   setStatus('running…', true);
   addThinking('Agent thinking…');
+  let failed = false;
 
   try {
     const res = await fetch('/run', {
@@ -818,10 +819,11 @@ async function run() {
           removeLastThinking();
           addAgentMsg('⚠ Error: ' + msg.content);
           setStatus('error', false);
+          failed = true;
 
         } else if (msg.type === 'done') {
           removeLastThinking();
-          setStatus('done', false);
+          setStatus(failed ? 'error' : 'done', false);  // "done" follows "error" on failures
         }
       }
     }

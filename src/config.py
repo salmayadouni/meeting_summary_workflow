@@ -47,3 +47,24 @@ GOOGLE_SCOPES = [
 
 # ── API keys ─────────────────────────────────────────────────
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+
+
+def _positive_int(name: str, default: int) -> int:
+    """Read a positive integer from the environment; fail fast at start-up on a bad value."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be a positive integer, got {raw!r}") from None
+    if value < 1:
+        raise ValueError(f"{name} must be a positive integer, got {raw!r}")
+    return value
+
+
+# ── Agent limits ─────────────────────────────────────────────
+# One iteration = one LLM call (+ the tool calls it requests). A normal run needs
+# roughly one per email, plus calendar and summary steps; the cap only stops a
+# model that keeps calling tools without ever finishing.
+AGENT_MAX_ITERATIONS = _positive_int("AGENT_MAX_ITERATIONS", 20)

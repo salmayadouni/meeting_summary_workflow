@@ -16,6 +16,7 @@ from src.session import UISession, sessions
 
 from tests.helpers import (
     OfflineTestCase,
+    endless_tool_calls_client,
     fake_completion,
     fake_openai_client,
     fake_tool_call,
@@ -484,6 +485,62 @@ class AgentLoopTests(AgentTestCase):
         self.agent.client = fake_openai_client(RuntimeError("rate limited"))
         await self.agent.run("Some notes")
         self.assertEqual(await self.drain(), [{"type": "error", "content": "rate limited"}, {"type": "done"}])
+
+
+class IterationBudgetTests(AgentTestCase):
+    """A model that keeps requesting tools is stopped after AGENT_MAX_ITERATIONS LLM calls."""
+
+    async def drain(self) -> list[dict]:
+        events = []
+        while not self.session.sse_queue.empty():
+            events.append(self.session.sse_queue.get_nowait())
+        return events
+
+    async def test_regression_endless_tool_calls_stop_at_the_budget(self):
+        """Regression: `while True` let a looping model call tools (and the paid API) forever."""
+        self.agent = MeetingAgent(session_id=self.session.session_id, max_iterations=3)
+        self.agent.client = endless_tool_calls_client()
+
+        await asyncio.wait_for(self.agent.run("notes"), timeout=2)
+
+        self.assertEqual(self.agent.client.chat.completions.create.await_count, 3)
+        events = await self.drain()
+        self.assertEqual([e["type"] for e in events[-2:]], ["error", "done"])
+        self.assertEqual(events[-2]["code"], "max_iterations")
+        self.assertIn("Stopped after 3 agent steps", events[-2]["content"])
+        self.assertEqual(sum(e["type"] == "tool_call" for e in events), 3)
+
+    async def test_no_side_effect_after_the_budget(self):
+        self.agent = MeetingAgent(session_id=self.session.session_id, max_iterations=2)
+        self.agent.client = endless_tool_calls_client("delete_calendar_event", {"title": "Weekly"})
+        self.mcp.return_value = []
+
+        await self.agent.run("notes")
+
+        self.assertEqual(self.mcp.await_count, 2)
+
+    async def test_finishing_on_the_last_allowed_step_is_not_an_error(self):
+        self.agent = MeetingAgent(session_id=self.session.session_id, max_iterations=2)
+        self.agent.client = fake_openai_client(
+            fake_completion(None, [fake_tool_call("c1", "format_summary", {"summary": "S"})], finish_reason="tool_calls"),
+            fake_completion("Done.", finish_reason="stop"),
+        )
+        await self.agent.run("notes")
+        self.assertNotIn("error", [e["type"] for e in await self.drain()])
+
+    def test_default_budget_comes_from_config(self):
+        with patch("src.config.AGENT_MAX_ITERATIONS", 7):
+            self.assertEqual(MeetingAgent().max_iterations, 7)
+
+    def test_budget_setting_is_validated(self):
+        from src.config import _positive_int
+        for raw, expected in [(None, 20), ("", 20), ("5", 5)]:
+            with self.subTest(raw=raw), patch.dict("os.environ", {} if raw is None else {"X_LIMIT": raw}, clear=False):
+                self.assertEqual(_positive_int("X_LIMIT", 20), expected)
+        for raw in ["0", "-3", "ten"]:
+            with self.subTest(raw=raw), patch.dict("os.environ", {"X_LIMIT": raw}):
+                with self.assertRaisesRegex(ValueError, "X_LIMIT must be a positive integer"):
+                    _positive_int("X_LIMIT", 20)
 
 
 if __name__ == "__main__":

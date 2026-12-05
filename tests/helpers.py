@@ -81,6 +81,17 @@ def fake_openai_client(*responses) -> SimpleNamespace:
     return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
 
 
+def endless_tool_calls_client(tool_name: str = "format_summary", args: dict | None = None) -> SimpleNamespace:
+    """An LLM that never finishes: every response requests another tool call."""
+    counter = iter(range(10**9))
+
+    async def create(**_):
+        return fake_completion(None, [fake_tool_call(f"call_{next(counter)}", tool_name, args or {"summary": "…"})],
+                               finish_reason="tool_calls")
+
+    return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=AsyncMock(side_effect=create))))
+
+
 async def max_loop_stall(coro) -> tuple[object, float]:
     """Run `coro` next to a 10 ms heartbeat; return its result and the longest time without a beat."""
     gaps: list[float] = []

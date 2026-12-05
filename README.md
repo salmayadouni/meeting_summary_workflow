@@ -179,6 +179,13 @@ or date, the agent uses the last event *it created in the same run*, never an ol
 Missing time and location default to 09:00 and TBD. With nothing reliable to attach, the email is sent
 without an invite.
 
+**Iteration budget.** Each loop iteration is one LLM call plus the tools it requests. The loop runs at
+most `AGENT_MAX_ITERATIONS` times (default 20, set in `.env`; a normal run needs about one per email
+plus a few for the calendar and summary). If the model is still requesting tools at that point, the run
+stops before calling anything else: the browser receives an `error` event (`"code": "max_iterations"`)
+then `done`, the session is closed, and actions already completed (emails sent, events created) stay
+done and recorded. The SSE stream now always ends with `done`, including after an error or a timeout.
+
 **Session lifecycle.** The stream waits at most 120 s for each agent event, and that includes the
 user's review of an email. When the stream ends early (timeout, or the browser tab is closed), the
 agent task and any pending confirmation are cancelled and the session is removed, so nothing keeps

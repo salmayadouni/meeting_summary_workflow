@@ -17,6 +17,7 @@ import openai
 
 from src.agent.prompts import EMAIL_REVISION_PROMPT, SYSTEM_PROMPT
 from src.agent.tool_schemas import TOOLS
+from src import config
 from src.config import OPENAI_API_KEY
 from src.integrations.mcp_client import McpToolError
 from src.services import calendar_service, email_ledger, email_service
@@ -34,11 +35,16 @@ ToolResult = dict | list
 ToolHandler = Callable[[dict], Awaitable[ToolResult]]
 
 
+class AgentBudgetExceeded(RuntimeError):
+    """The LLM was still requesting tools when the iteration budget ran out."""
+
+
 class MeetingAgent:
     """Runs the tool-calling loop for one set of meeting notes (one UI session)."""
 
-    def __init__(self, session_id: str | None = None):
+    def __init__(self, session_id: str | None = None, max_iterations: int | None = None):
         self.session_id = session_id
+        self.max_iterations = max_iterations or config.AGENT_MAX_ITERATIONS
         self.client     = openai.AsyncOpenAI(api_key=OPENAI_API_KEY)
         # Calendar events created by this agent run (used for email invites).
         self._events_created_this_run: list[dict] = []
@@ -53,8 +59,10 @@ class MeetingAgent:
 
     async def run(self, meeting_notes: str) -> None:
         """
-        Run the agent until the LLM stops calling tools. All progress is pushed
-        to the session's SSE queue; a final "done" event is always emitted.
+        Run the agent until the LLM stops calling tools, for at most
+        `max_iterations` LLM calls. All progress is pushed to the session's SSE
+        queue; a final "done" event is always emitted, after an "error" event
+        if the run failed or ran out of budget.
         """
         messages: list[Any] = [
             {"role": "system", "content": SYSTEM_PROMPT},
@@ -62,7 +70,7 @@ class MeetingAgent:
         ]
 
         try:
-            while True:
+            for _ in range(self.max_iterations):
                 response = await self.client.chat.completions.create(
                     model=AGENT_MODEL,
                     messages=messages,
@@ -86,6 +94,16 @@ class MeetingAgent:
 
                 for tool_call in msg.tool_calls:
                     messages.append(await self._run_tool_call(tool_call))
+            else:
+                raise AgentBudgetExceeded(
+                    f"Stopped after {self.max_iterations} agent steps without a final answer "
+                    f"(limit AGENT_MAX_ITERATIONS={self.max_iterations}). Actions already completed "
+                    f"are kept; no further tool was called."
+                )
+
+        except AgentBudgetExceeded as exc:
+            logger.warning("Agent budget exceeded: %s", exc)
+            await self.emit({"type": "error", "code": "max_iterations", "content": str(exc)})
 
         except Exception as exc:
             logger.exception("Agent error")

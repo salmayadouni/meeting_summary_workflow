@@ -64,7 +64,13 @@ async def run_agent(request: RunRequest):
 
 
 async def _event_stream(session: UISession, notes: str):
-    """Run the agent in the background and forward its queued events until done or error."""
+    """
+    Run the agent in the background and forward its queued events until "done".
+
+    The agent reports failures (LLM error, iteration budget exceeded) as an
+    "error" event followed by "done", so the stream forwards both. When the
+    stream itself gives up (timeout, unexpected error) it sends the same pair.
+    """
     task: asyncio.Task | None = None
     try:
         yield sse({"type": "session", "session_id": session.session_id})
@@ -75,15 +81,17 @@ async def _event_stream(session: UISession, notes: str):
         while True:
             event = await asyncio.wait_for(session.sse_queue.get(), timeout=EVENT_TIMEOUT_SECONDS)
             yield sse(event)
-            if event.get("type") in ("done", "error"):
+            if event.get("type") == "done":
                 break
 
         await task
 
     except asyncio.TimeoutError:
         yield sse({"type": "error", "content": "Agent timed out."})
+        yield sse({"type": "done"})
     except Exception as exc:
         yield sse({"type": "error", "content": str(exc)})
+        yield sse({"type": "done"})
     finally:
         # Runs on completion, error, timeout and client disconnect alike.
         close_session(session, task)

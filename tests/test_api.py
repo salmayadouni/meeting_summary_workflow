@@ -126,8 +126,8 @@ class StreamCleanupTests(unittest.IsolatedAsyncioTestCase):
     async def test_regression_timeout_cancels_agent_and_pending_confirmation(self):
         events = [json.loads(chunk[len("data: "):]) async for chunk in app_module._event_stream(self.session, "notes")]
 
-        self.assertEqual([e["type"] for e in events], ["session", "confirm_email", "error"])
-        self.assertEqual(events[-1]["content"], "Agent timed out.")
+        self.assertEqual([e["type"] for e in events], ["session", "confirm_email", "error", "done"])
+        self.assertEqual(events[-2]["content"], "Agent timed out.")
         await self.assert_agent_stopped_and_session_closed()
 
     async def test_regression_client_disconnect_cancels_agent(self):
@@ -138,6 +138,30 @@ class StreamCleanupTests(unittest.IsolatedAsyncioTestCase):
         await stream.aclose()
 
         await self.assert_agent_stopped_and_session_closed()
+
+
+class AgentBudgetStreamTests(unittest.IsolatedAsyncioTestCase):
+    """End to end through the SSE stream, with the real MeetingAgent and an LLM that never stops."""
+
+    async def test_budget_exceeded_reaches_the_browser_as_error_then_done(self):
+        from src.agent import meeting_agent
+        from tests.helpers import endless_tool_calls_client
+
+        session = UISession(session_id="looping")
+        sessions[session.session_id] = session
+        self.addCleanup(sessions.pop, session.session_id, None)
+        client = endless_tool_calls_client()
+
+        with patch.object(meeting_agent.openai, "AsyncOpenAI", return_value=client), \
+             patch("src.config.AGENT_MAX_ITERATIONS", 4):
+            events = [json.loads(chunk[len("data: "):])
+                      async for chunk in app_module._event_stream(session, "notes")]
+
+        self.assertEqual([e["type"] for e in events[-2:]], ["error", "done"])
+        self.assertEqual(events[-2]["code"], "max_iterations")
+        self.assertEqual(client.chat.completions.create.await_count, 4)
+        self.assertNotIn(session.session_id, sessions)   # session cleaned up
+        self.assertEqual([t for t in asyncio.all_tasks() if "MeetingAgent.run" in repr(t)], [])
 
 
 if __name__ == "__main__":
