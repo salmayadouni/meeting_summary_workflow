@@ -31,3 +31,4 @@ dist/
 
 # Agent conversations (meeting notes, email drafts, action records)
 conversations/
+token.json.backup
