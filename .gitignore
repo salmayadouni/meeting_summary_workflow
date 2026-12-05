@@ -1,8 +1,34 @@
-token.json
-contacts.json
-credentials.json
-eval_report.json
-temp_pipeline_data.json
+# ── Secrets & credentials ───────────────────────────────────
 .env
-__pycache__
+.env.*
+!.env.example
+credentials.json
+client_secret*.json
+token.json
+
+# ── Local / personal data (generated at runtime) ────────────
 company_memory.json
+contacts.json
+temp_pipeline_data.json
+eval_report.json
+
+# ── Python ──────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+*.log
+
+# ── OS / editor ─────────────────────────────────────────────
+.DS_Store
+
+# Agent conversations (meeting notes, email drafts, action records)
+conversations/
+token.json.backup

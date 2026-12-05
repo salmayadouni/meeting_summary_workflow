@@ -2,26 +2,31 @@
 mcp_servers/gmail_server.py
 Gmail MCP Server — exposes send_email tool via MCP protocol.
 
-Run with:
+Run from the project root with:
     uv run python mcp_servers/gmail_server.py
 """
 
+import asyncio
 import base64
 import os
 import sys
-from email import encoders
-from email.mime.base import MIMEBase
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 
 from mcp.server.fastmcp import FastMCP
 
+# Allow `python mcp_servers/gmail_server.py` to import the `src` package.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from auth import get_google_credentials      # noqa: E402
 from googleapiclient.discovery import build  # noqa: E402
 
-mcp = FastMCP("Gmail MCP Server")
+from src.config import GMAIL_MCP_PORT, MCP_HOST, MCP_PATH  # noqa: E402
+from src.integrations.google_auth import get_google_credentials  # noqa: E402
+
+# Passing a loopback host here (not later via mcp.settings) also makes FastMCP
+# enable its DNS-rebinding protection: only Host/Origin headers naming
+# 127.0.0.1 / localhost / [::1] are accepted.
+mcp = FastMCP("Gmail MCP Server", host=MCP_HOST, port=GMAIL_MCP_PORT, streamable_http_path=MCP_PATH)
 
 
 def _service():
@@ -45,7 +50,8 @@ async def send_email(
         body:        Plain-text email body.
         ics_content: Optional iCalendar (.ics) file content to attach.
     """
-    service = _service()
+    # Blocking Google client calls run in a worker thread (see calendar_server.py).
+    service = await asyncio.to_thread(_service)
 
     message = MIMEMultipart("mixed")
     message["to"]      = to_address
@@ -60,10 +66,10 @@ async def send_email(
         message.attach(ics_part)
 
     raw    = base64.urlsafe_b64encode(message.as_bytes()).decode()
-    result = service.users().messages().send(
+    result = await asyncio.to_thread(service.users().messages().send(
         userId="me",
         body={"raw": raw},
-    ).execute()
+    ).execute)
 
     return {
         "message_id":    result.get("id"),
@@ -74,8 +80,5 @@ async def send_email(
 
 
 if __name__ == "__main__":
-    print("Starting Gmail MCP Server on http://0.0.0.0:8083/mcp")
-    mcp.settings.host = "0.0.0.0"
-    mcp.settings.port = 8083
-    mcp.settings.streamable_http_path = "/mcp"
+    print(f"Starting Gmail MCP Server on http://{mcp.settings.host}:{mcp.settings.port}{mcp.settings.streamable_http_path}")
     mcp.run(transport="streamable-http")
